@@ -11,7 +11,8 @@ namespace Reactionary.Services;
 public sealed class ReactionEngine : IDisposable
 {
     private static readonly TimeSpan ScanInterval = TimeSpan.FromMilliseconds(250);
-    private static readonly TimeSpan RestoreTargetDelay = TimeSpan.FromMilliseconds(150);
+    private const int RestoreTargetMinDelayMs = 150;
+    private const int RestoreTargetMaxDelayMs = 350;
     private const float LeaveRangeHysteresisYalms = 1.0f;
 
     private static readonly ConditionFlag[] BlockingConditionFlags =
@@ -61,6 +62,10 @@ public sealed class ReactionEngine : IDisposable
         bool WasMotionOnly,
         DateTime ExecuteAtUtc);
 
+    private readonly record struct PendingProximityReaction(
+        uint TargetEntityId,
+        DateTime ExecuteAtUtc);
+
     private readonly Configuration configuration;
     private readonly EmoteExecutor emoteExecutor;
     private readonly EmoteListener emoteListener;
@@ -80,6 +85,7 @@ public sealed class ReactionEngine : IDisposable
     private DateTime lastReplyGlobalUtc = DateTime.MinValue;
 
     private PendingTargetRestore? pendingRestore;
+    private PendingProximityReaction? pendingProximity;
 
     public string StatusText { get; private set; } = "Initializing";
     public string LastReactedPlayerName { get; private set; } = string.Empty;
@@ -121,6 +127,7 @@ public sealed class ReactionEngine : IDisposable
         trackedPlayers.Clear();
         replyPlayerCooldowns.Clear();
         pendingReplies.Clear();
+        pendingProximity = null;
         lastGlobalReactionUtc = DateTime.MinValue;
         lastReplyGlobalUtc = DateTime.MinValue;
         pendingRestore = null;
@@ -157,6 +164,7 @@ public sealed class ReactionEngine : IDisposable
         trackedPlayers.Clear();
         replyPlayerCooldowns.Clear();
         pendingReplies.Clear();
+        pendingProximity = null;
         pendingRestore = null;
         MatchingPlayersInRangeCount = 0;
     }
@@ -168,6 +176,7 @@ public sealed class ReactionEngine : IDisposable
         ProcessPendingTargetRestore(now);
         DrainIncomingEmotes();
         ProcessPendingReplies(now);
+        ProcessPendingProximityReaction(now);
 
         if (now - lastScanUtc < ScanInterval)
             return;
@@ -180,6 +189,7 @@ public sealed class ReactionEngine : IDisposable
 
         if (!configuration.Enabled)
         {
+            pendingProximity = null;
             StatusText = "Disabled";
             MatchingPlayersInRangeCount = 0;
             return;
@@ -187,6 +197,7 @@ public sealed class ReactionEngine : IDisposable
 
         if (!playerAvailable)
         {
+            pendingProximity = null;
             StatusText = availabilityStatus;
             MatchingPlayersInRangeCount = 0;
             return;
@@ -194,6 +205,21 @@ public sealed class ReactionEngine : IDisposable
 
         StatusText = "Active";
         ScanAndReact(localPlayer!, now);
+    }
+
+    private static TimeSpan ComputeDelay(bool randomize, float minSeconds, float maxSeconds)
+    {
+        var min = Math.Clamp(minSeconds, 0f, 30f);
+        var max = Math.Clamp(maxSeconds, 0f, 30f);
+        if (!randomize || max <= min)
+            return TimeSpan.FromSeconds(min);
+
+        return TimeSpan.FromSeconds(min + (Random.Shared.NextDouble() * (max - min)));
+    }
+
+    private static TimeSpan GetRestoreTargetDelay()
+    {
+        return TimeSpan.FromMilliseconds(Random.Shared.Next(RestoreTargetMinDelayMs, RestoreTargetMaxDelayMs + 1));
     }
 
     private void UpdateReplyStatus(bool playerAvailable, string availabilityStatus)
@@ -223,7 +249,10 @@ public sealed class ReactionEngine : IDisposable
             if (configuration.ReplyIgnoreMotionOnly && incoming.WasMotionOnly)
                 continue;
 
-            var delay = TimeSpan.FromSeconds(Math.Clamp(configuration.ReplyDelaySeconds, 0f, 10f));
+            var delay = ComputeDelay(
+                configuration.ReplyRandomizeDelay,
+                configuration.ReplyDelayMinSeconds,
+                configuration.ReplyDelayMaxSeconds);
             var pending = new PendingReply(
                 incoming.SenderEntityId,
                 incoming.EmoteId,
@@ -315,7 +344,7 @@ public sealed class ReactionEngine : IDisposable
                 if (configuration.RestorePreviousTarget && previousTargetEntityId != senderEntityId)
                 {
                     pendingRestore = new PendingTargetRestore(
-                        now + RestoreTargetDelay,
+                        now + GetRestoreTargetDelay(),
                         senderEntityId,
                         previousTargetEntityId);
                 }
@@ -496,6 +525,23 @@ public sealed class ReactionEngine : IDisposable
 
         MatchingPlayersInRangeCount = matchingCount;
 
+        if (pendingProximity is { } existingPending)
+        {
+            if (!seenEntityIds.Contains(existingPending.TargetEntityId))
+            {
+                pendingProximity = null;
+            }
+            else if (objectTable.SearchByEntityId(existingPending.TargetEntityId) is IPlayerCharacter pendingPlayer
+                && Vector3.Distance(localPlayer.Position, pendingPlayer.Position) <= triggerRangeYalms)
+            {
+                return;
+            }
+            else
+            {
+                pendingProximity = null;
+            }
+        }
+
         if (bestCandidate is null)
             return;
 
@@ -505,11 +551,82 @@ public sealed class ReactionEngine : IDisposable
             return;
         }
 
-        var previousTargetEntityId = targetManager.Target?.EntityId ?? 0;
-        var reactedTargetEntityId = bestCandidate.EntityId;
-        var targetName = bestCandidate.Name.TextValue;
+        var delay = ComputeDelay(
+            configuration.ProximityRandomizeDelay,
+            configuration.ProximityDelayMinSeconds,
+            configuration.ProximityDelayMaxSeconds);
 
-        targetManager.Target = bestCandidate;
+        if (delay <= TimeSpan.Zero)
+        {
+            ExecuteProximityReaction(bestCandidate, bestDistance, now);
+        }
+        else
+        {
+            pendingProximity = new PendingProximityReaction(bestCandidate.EntityId, now + delay);
+            log.Debug($"Scheduled reaction to {bestCandidate.Name.TextValue} in {delay.TotalSeconds:F2}s.");
+        }
+    }
+
+    private void ProcessPendingProximityReaction(DateTime now)
+    {
+        if (pendingProximity is not { } pending)
+            return;
+
+        if (!configuration.Enabled || !IsPlayerAvailableToEmote(out var localPlayer, out _))
+        {
+            pendingProximity = null;
+            return;
+        }
+
+        if (now < pending.ExecuteAtUtc)
+            return;
+
+        pendingProximity = null;
+
+        var globalCooldown = TimeSpan.FromSeconds(MathF.Max(0f, configuration.GlobalCooldownSeconds));
+        if ((now - lastGlobalReactionUtc) < globalCooldown)
+            return;
+
+        if (objectTable.SearchByEntityId(pending.TargetEntityId) is not IPlayerCharacter candidate)
+            return;
+
+        if (candidate.EntityId == localPlayer!.EntityId || !candidate.IsTargetable || candidate.CurrentHp == 0)
+            return;
+
+        if (!MatchesFilter(candidate))
+            return;
+
+        var distance = Vector3.Distance(localPlayer.Position, candidate.Position);
+        var triggerRangeYalms = MathF.Max(0.5f, configuration.RangeYalms);
+        if (distance > triggerRangeYalms)
+            return;
+
+        if (trackedPlayers.TryGetValue(candidate.EntityId, out var tracking))
+        {
+            var perPlayerCooldown = TimeSpan.FromSeconds(MathF.Max(0f, configuration.PerPlayerCooldownSeconds));
+            if (configuration.RequireLeaveRange && tracking.StillInRange)
+                return;
+
+            if ((now - tracking.LastReactedUtc) < perPlayerCooldown)
+                return;
+        }
+
+        if (string.IsNullOrWhiteSpace(EmoteExecutor.NormalizeEmoteCommand(configuration.EmoteCommand, configuration.MotionOnly)))
+        {
+            StatusText = "Paused (Invalid Emote)";
+            return;
+        }
+
+        ExecuteProximityReaction(candidate, distance, now);
+    }
+
+    private void ExecuteProximityReaction(IPlayerCharacter candidate, float distanceYalms, DateTime now)
+    {
+        var previousTargetEntityId = targetManager.Target?.EntityId ?? 0;
+        var reactedTargetEntityId = candidate.EntityId;
+        var targetName = candidate.Name.TextValue;
+
+        targetManager.Target = candidate;
 
         if (emoteExecutor.ExecuteEmoteCommand(configuration.EmoteCommand, configuration.MotionOnly))
         {
@@ -529,12 +646,12 @@ public sealed class ReactionEngine : IDisposable
             if (configuration.RestorePreviousTarget && previousTargetEntityId != reactedTargetEntityId)
             {
                 pendingRestore = new PendingTargetRestore(
-                    now + RestoreTargetDelay,
+                    now + GetRestoreTargetDelay(),
                     reactedTargetEntityId,
                     previousTargetEntityId);
             }
 
-            log.Debug($"Reacted to {targetName} ({bestDistance * 3.0f:F1} ft) with '{configuration.EmoteCommand}'.");
+            log.Debug($"Reacted to {targetName} ({distanceYalms * 3.0f:F1} ft) with '{configuration.EmoteCommand}'.");
         }
     }
 
@@ -569,6 +686,7 @@ public sealed class ReactionEngine : IDisposable
         trackedPlayers.Clear();
         replyPlayerCooldowns.Clear();
         pendingReplies.Clear();
+        pendingProximity = null;
         pendingRestore = null;
     }
 }

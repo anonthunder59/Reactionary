@@ -63,6 +63,12 @@ public class Configuration : IPluginConfiguration
 
     public bool RequireLeaveRange { get; set; } = true;
 
+    public bool ProximityRandomizeDelay { get; set; } = true;
+
+    public float ProximityDelayMinSeconds { get; set; } = 0.5f;
+
+    public float ProximityDelayMaxSeconds { get; set; } = 2.0f;
+
     public bool SkipWhileMounted { get; set; } = true;
 
     public bool RestorePreviousTarget { get; set; } = false;
@@ -77,7 +83,11 @@ public class Configuration : IPluginConfiguration
 
     public ReplyMotionMode ReplyMotionMode { get; set; } = ReplyMotionMode.MatchSender;
 
-    public float ReplyDelaySeconds { get; set; } = 1.0f;
+    public bool ReplyRandomizeDelay { get; set; } = true;
+
+    public float ReplyDelayMinSeconds { get; set; } = 0.8f;
+
+    public float ReplyDelayMaxSeconds { get; set; } = 2.5f;
 
     public float ReplyMaxDistanceFeet { get; set; } = 30.0f;
 

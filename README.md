@@ -11,13 +11,14 @@ An FFXIV Dalamud plugin (API 15 / .NET 10) that automatically targets nearby pla
 - Optional **Motion Only** mode (suppresses emote chat text)
 - Configurable **Trigger Range** in feet (default `15 ft` = `5.0 yalms`)
 - **Global cooldown**, **per-player cooldown**, and **wait until player leaves range** tracking to prevent spam
+- Configurable **randomized delay** (min/max seconds, or fixed delay when toggled off)
 
 ### Emote Reply
 - Automatically replies when another player targets you with an emote
 - **Reply with same emote if owned** (resolves targeted/height-adjusted variants and checks character unlock status via `IUnlockState`)
 - Configurable unowned behavior: **Use Fallback Emote** (default `/wave`) or **Do Not Reply**
 - **Reply Motion Mode**: Match Sender, Always Motion, or Never Motion
-- Configurable **Reply Delay**, **Max Reply Range**, **Global Reply Cooldown**, and **Per-Player Reply Cooldown**
+- Configurable **Randomized Reply Delay** (min/max seconds, or fixed delay), **Max Reply Range**, **Global Reply Cooldown**, and **Per-Player Reply Cooldown**
 - Optional **race & gender filter** and **ignore incoming motion-only emotes** toggles
 
 ### Shared Safety & Behavior

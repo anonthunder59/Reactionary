@@ -241,6 +241,15 @@ public sealed class ConfigWindow : Window, IDisposable
             configuration.RequireLeaveRange = requireLeaveRange;
             changed = true;
         }
+
+        ImGui.Spacing();
+        var proxRandomize = configuration.ProximityRandomizeDelay;
+        var proxMin = configuration.ProximityDelayMinSeconds;
+        var proxMax = configuration.ProximityDelayMaxSeconds;
+        DrawDelayControls("prox", ref proxRandomize, ref proxMin, ref proxMax, 10.0f, ref changed);
+        configuration.ProximityRandomizeDelay = proxRandomize;
+        configuration.ProximityDelayMinSeconds = proxMin;
+        configuration.ProximityDelayMaxSeconds = proxMax;
     }
 
     private void DrawReplyTab(ref bool changed)
@@ -368,14 +377,15 @@ public sealed class ConfigWindow : Window, IDisposable
             ImGui.EndCombo();
         }
 
-        var delaySeconds = configuration.ReplyDelaySeconds;
-        ImGui.SetNextItemWidth(200);
-        if (ImGui.SliderFloat("Reply Delay (s)", ref delaySeconds, 0.0f, 5.0f, "%.1f s"))
-        {
-            configuration.ReplyDelaySeconds = delaySeconds;
-            changed = true;
-        }
+        var replyRandomize = configuration.ReplyRandomizeDelay;
+        var replyMin = configuration.ReplyDelayMinSeconds;
+        var replyMax = configuration.ReplyDelayMaxSeconds;
+        DrawDelayControls("reply", ref replyRandomize, ref replyMin, ref replyMax, 10.0f, ref changed);
+        configuration.ReplyRandomizeDelay = replyRandomize;
+        configuration.ReplyDelayMinSeconds = replyMin;
+        configuration.ReplyDelayMaxSeconds = replyMax;
 
+        ImGui.Spacing();
         var maxDistanceFeet = configuration.ReplyMaxDistanceFeet;
         ImGui.SetNextItemWidth(200);
         if (ImGui.SliderFloat("Max Reply Range (ft)", ref maxDistanceFeet, 5.0f, 100.0f, "%.1f ft"))
@@ -449,6 +459,49 @@ public sealed class ConfigWindow : Window, IDisposable
         {
             ImGui.SameLine();
             ImGui.TextColored(testFeedbackIsError ? ColorRed : ColorGreen, testFeedback);
+        }
+    }
+
+    private static void DrawDelayControls(
+        string idSuffix,
+        ref bool randomize,
+        ref float minSeconds,
+        ref float maxSeconds,
+        float sliderMax,
+        ref bool changed)
+    {
+        if (ImGui.Checkbox($"Randomize delay###rand_{idSuffix}", ref randomize))
+        {
+            changed = true;
+        }
+
+        if (randomize)
+        {
+            ImGui.SetNextItemWidth(200);
+            if (ImGui.SliderFloat($"Min Delay (s)###min_{idSuffix}", ref minSeconds, 0.0f, sliderMax, "%.2f s"))
+            {
+                if (maxSeconds < minSeconds)
+                    maxSeconds = minSeconds;
+                changed = true;
+            }
+
+            ImGui.SetNextItemWidth(200);
+            if (ImGui.SliderFloat($"Max Delay (s)###max_{idSuffix}", ref maxSeconds, 0.0f, sliderMax, "%.2f s"))
+            {
+                if (minSeconds > maxSeconds)
+                    minSeconds = maxSeconds;
+                changed = true;
+            }
+        }
+        else
+        {
+            ImGui.SetNextItemWidth(200);
+            if (ImGui.SliderFloat($"Delay (s)###fixed_{idSuffix}", ref minSeconds, 0.0f, sliderMax, "%.2f s"))
+            {
+                if (maxSeconds < minSeconds)
+                    maxSeconds = minSeconds;
+                changed = true;
+            }
         }
     }
 
