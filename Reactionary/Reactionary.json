@@ -1,0 +1,15 @@
+{
+  "Author": "anonthunder59",
+  "Name": "Reactionary",
+  "InternalName": "Reactionary",
+  "RepoUrl": "https://github.com/anonthunder59/Reactionary",
+  "Punchline": "Automatically targets nearby players of a chosen race and gender and performs an emote.",
+  "Description": "Monitors nearby players while out of combat and automatically targets and emotes at players matching your configured race and gender within range (default 15 feet / 5 yalms).",
+  "ApplicableVersion": "any",
+  "DalamudApiLevel": 15,
+  "Tags": [
+    "emote",
+    "social",
+    "automation"
+  ]
+}

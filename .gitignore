@@ -1,0 +1,18 @@
+# Build artifacts
+bin/
+obj/
+*.zip
+
+# IDE files
+.vs/
+.vscode/
+.idea/
+*.user
+*.suo
+*.sln.docstates
+*.swp
+*~
+
+# OS files
+.DS_Store
+Thumbs.db
