@@ -1,692 +1,422 @@
-using System.Numerics;
-using Dalamud.Game.ClientState.Conditions;
-using Dalamud.Game.ClientState.Objects;
-using Dalamud.Game.ClientState.Objects.Enums;
-using Dalamud.Game.ClientState.Objects.SubKinds;
-using Dalamud.Game.ClientState.Objects.Types;
+using System.Runtime.CompilerServices;
+using System.Runtime.InteropServices;
+using Dalamud.Hooking;
 using Dalamud.Plugin.Services;
+using FFXIVClientStructs.FFXIV.Client.Game;
+using FFXIVClientStructs.FFXIV.Client.Game.Character;
+using FFXIVClientStructs.FFXIV.Client.Game.Control;
+using FFXIVClientStructs.FFXIV.Client.Game.Object;
+using FFXIVClientStructs.FFXIV.Common.Math;
 
 namespace Reactionary.Services;
 
-public sealed class ReactionEngine : IDisposable
+public sealed unsafe class ReactionEngine : IDisposable
 {
-    private static readonly TimeSpan ScanInterval = TimeSpan.FromMilliseconds(250);
-    private const int RestoreTargetMinDelayMs = 150;
-    private const int RestoreTargetMaxDelayMs = 350;
-    private const float LeaveRangeHysteresisYalms = 1.0f;
+    private const long ScanIntervalMs = 250;
+    private const float LeaveRangeHysteresisYalms = 1f;
+    private const ulong InvalidGameObjectId = 0xE0000000UL;
 
-    private static readonly ConditionFlag[] BlockingConditionFlags =
-    [
-        ConditionFlag.BetweenAreas,
-        ConditionFlag.BetweenAreas51,
-        ConditionFlag.WatchingCutscene,
-        ConditionFlag.WatchingCutscene78,
-        ConditionFlag.OccupiedInCutSceneEvent,
-        ConditionFlag.OccupiedInQuestEvent,
-        ConditionFlag.OccupiedInEvent,
-        ConditionFlag.OccupiedSummoningBell,
-        ConditionFlag.Occupied33,
-        ConditionFlag.Occupied39,
-        ConditionFlag.Crafting,
-        ConditionFlag.PreparingToCraft,
-        ConditionFlag.ExecutingCraftingAction,
-        ConditionFlag.Gathering,
-        ConditionFlag.ExecutingGatheringAction,
-        ConditionFlag.Unconscious,
-        ConditionFlag.BeingMoved,
-        ConditionFlag.LoggingOut,
-    ];
+    private struct TrackState { public long LastReactedMs; public uint LastSeenEpoch; public bool StillInRange; }
+    private readonly record struct ReplyItem(uint SenderId, uint EmoteId, bool Motion, long TimeMs);
+    private readonly record struct PendingProximity(uint TargetId, long ExecuteAtMs);
+    private readonly record struct PendingRestore(long RestoreAtMs, uint ReactedEntityId, GameObjectId PrevObjectId);
 
-    private static readonly ConditionFlag[] MountedConditionFlags =
-    [
-        ConditionFlag.Mounted,
-        ConditionFlag.RidingPillion,
-        ConditionFlag.Mounting,
-        ConditionFlag.Mounting71,
-    ];
-
-    private sealed class PlayerTrackingState
-    {
-        public DateTime LastReactedUtc { get; set; }
-        public bool StillInRange { get; set; }
-    }
-
-    private readonly record struct PendingTargetRestore(
-        DateTime RestoreAtUtc,
-        uint ReactedTargetEntityId,
-        uint PreviousTargetEntityId);
-
-    private readonly record struct PendingReply(
-        uint SenderEntityId,
-        uint EmoteId,
-        bool WasMotionOnly,
-        DateTime ExecuteAtUtc);
-
-    private readonly record struct PendingProximityReaction(
-        uint TargetEntityId,
-        DateTime ExecuteAtUtc);
-
-    private readonly Configuration configuration;
-    private readonly EmoteExecutor emoteExecutor;
-    private readonly EmoteListener emoteListener;
+    private readonly Configuration cfg;
+    private readonly EmoteExecutor executor;
     private readonly IFramework framework;
-    private readonly IObjectTable objectTable;
-    private readonly ITargetManager targetManager;
-    private readonly ICondition condition;
     private readonly IClientState clientState;
     private readonly IPluginLog log;
 
-    private readonly Dictionary<uint, PlayerTrackingState> trackedPlayers = [];
-    private readonly Dictionary<uint, DateTime> replyPlayerCooldowns = [];
-    private readonly List<PendingReply> pendingReplies = [];
+    private readonly Dictionary<uint, TrackState> tracked = [];
+    private readonly List<uint> inRangeKeys = [];
+    private readonly Dictionary<uint, long> replyCooldowns = [];
+    private readonly List<ReplyItem> pendingReplies = [];
+    private readonly ReplyItem[] ring = new ReplyItem[32];
+    private readonly object ringLock = new();
 
-    private DateTime lastScanUtc = DateTime.MinValue;
-    private DateTime lastGlobalReactionUtc = DateTime.MinValue;
-    private DateTime lastReplyGlobalUtc = DateTime.MinValue;
+    private Hook<EmoteController.Delegates.PlayEmote>? playEmoteHook;
+    private int ringHead, ringCount;
+    private uint scanEpoch;
+    private long nextScanMs, lastGlobalMs = long.MinValue / 2, lastReplyGlobalMs = long.MinValue / 2;
+    private long lastReactionMs = -1, lastReplyMs = -1;
+    private PendingRestore? pendingRestore;
+    private PendingProximity? pendingProximity;
 
-    private PendingTargetRestore? pendingRestore;
-    private PendingProximityReaction? pendingProximity;
-
+    public bool IsHookActive { get; private set; }
     public string StatusText { get; private set; } = "Initializing";
     public string LastReactedPlayerName { get; private set; } = string.Empty;
-    public DateTime? LastReactionUtc { get; private set; }
     public int MatchingPlayersInRangeCount { get; private set; }
-
     public string ReplyStatusText { get; private set; } = "Initializing";
     public string LastRepliedPlayerName { get; private set; } = string.Empty;
     public string LastReplyCommand { get; private set; } = string.Empty;
-    public DateTime? LastReplyUtc { get; private set; }
+    public double? LastReactionElapsedSeconds => lastReactionMs < 0 ? null : (Environment.TickCount64 - lastReactionMs) / 1000.0;
+    public double? LastReplyElapsedSeconds => lastReplyMs < 0 ? null : (Environment.TickCount64 - lastReplyMs) / 1000.0;
 
-    public ReactionEngine(
-        Configuration configuration,
-        EmoteExecutor emoteExecutor,
-        EmoteListener emoteListener,
-        IFramework framework,
-        IObjectTable objectTable,
-        ITargetManager targetManager,
-        ICondition condition,
-        IClientState clientState,
-        IPluginLog log)
+    public ReactionEngine(Configuration cfg, EmoteExecutor executor, IFramework framework, IClientState clientState, IGameInteropProvider interop, IPluginLog log)
     {
-        this.configuration = configuration;
-        this.emoteExecutor = emoteExecutor;
-        this.emoteListener = emoteListener;
+        this.cfg = cfg;
+        this.executor = executor;
         this.framework = framework;
-        this.objectTable = objectTable;
-        this.targetManager = targetManager;
-        this.condition = condition;
         this.clientState = clientState;
         this.log = log;
 
-        this.framework.Update += OnFrameworkUpdate;
-        this.clientState.TerritoryChanged += OnTerritoryChanged;
+        try
+        {
+            var addr = EmoteController.Addresses.PlayEmote.Value;
+            if (addr != 0)
+            {
+                playEmoteHook = interop.HookFromAddress<EmoteController.Delegates.PlayEmote>(addr, OnPlayEmoteDetour);
+                playEmoteHook.Enable();
+                IsHookActive = true;
+            }
+        }
+        catch (Exception ex) { log.Error(ex, "Failed to hook EmoteController.PlayEmote."); }
+
+        framework.Update += OnUpdate;
+        clientState.TerritoryChanged += OnTerritoryChanged;
     }
 
     public void ResetCooldowns()
     {
-        trackedPlayers.Clear();
-        replyPlayerCooldowns.Clear();
+        tracked.Clear();
+        inRangeKeys.Clear();
+        replyCooldowns.Clear();
         pendingReplies.Clear();
         pendingProximity = null;
-        lastGlobalReactionUtc = DateTime.MinValue;
-        lastReplyGlobalUtc = DateTime.MinValue;
         pendingRestore = null;
-        log.Debug("Cleared all Reactionary cooldowns.");
+        lastGlobalMs = lastReplyGlobalMs = long.MinValue / 2;
     }
 
     public bool IsPlayerBlockedForManualTest(out string reason)
     {
-        var localPlayer = objectTable.LocalPlayer;
-        if (localPlayer is null)
-        {
-            reason = "Not logged in.";
-            return true;
-        }
-
-        if (localPlayer.CurrentHp == 0)
-        {
-            reason = "Character is incapacitated.";
-            return true;
-        }
-
-        if (condition[ConditionFlag.InCombat])
-        {
-            reason = "Cannot emote while in combat.";
-            return true;
-        }
-
+        var local = Control.GetLocalPlayer();
+        var c = Conditions.Instance();
+        if (local is null || c is null) { reason = "Not logged in."; return true; }
+        if (local->Health == 0 || c->Dead) { reason = "Character is incapacitated."; return true; }
+        if (c->InCombat) { reason = "Cannot emote while in combat."; return true; }
         reason = string.Empty;
         return false;
     }
 
-    private void OnTerritoryChanged(uint territoryId)
+    private void OnTerritoryChanged(uint _)
     {
-        trackedPlayers.Clear();
-        replyPlayerCooldowns.Clear();
-        pendingReplies.Clear();
-        pendingProximity = null;
-        pendingRestore = null;
+        ResetCooldowns();
         MatchingPlayersInRangeCount = 0;
+        lock (ringLock) { ringHead = ringCount = 0; }
     }
 
-    private void OnFrameworkUpdate(IFramework frameworkService)
+    private bool OnPlayEmoteDetour(EmoteController* self, uint emoteId, EmoteController.PlayEmoteOption* options)
     {
-        var now = DateTime.UtcNow;
+        var result = playEmoteHook!.Original(self, emoteId, options);
+        if (!cfg.ReplyEnabled || self is null || emoteId == 0) return result;
 
-        ProcessPendingTargetRestore(now);
-        DrainIncomingEmotes();
-        ProcessPendingReplies(now);
-        ProcessPendingProximityReaction(now);
-
-        if (now - lastScanUtc < ScanInterval)
-            return;
-
-        lastScanUtc = now;
-
-        var playerAvailable = IsPlayerAvailableToEmote(out var localPlayer, out var availabilityStatus);
-
-        UpdateReplyStatus(playerAvailable, availabilityStatus);
-
-        if (!configuration.Enabled)
+        try
         {
-            pendingProximity = null;
-            StatusText = "Disabled";
-            MatchingPlayersInRangeCount = 0;
+            var owner = self->OwnerObject;
+            var local = Control.GetLocalPlayer();
+            if (owner is null || local is null || owner->ObjectKind != ObjectKind.Pc || owner->EntityId == 0 || owner->EntityId == local->EntityId)
+                return result;
+
+            var targetId = options is not null ? (ulong)options->TargetId : (ulong)self->Target;
+            if (targetId == 0 || targetId == InvalidGameObjectId || targetId != (ulong)local->GetGameObjectId())
+                return result;
+
+            var ev = new ReplyItem(owner->EntityId, emoteId, options is not null && options->DisableLogMessage, Environment.TickCount64);
+            lock (ringLock)
+            {
+                var tail = (ringHead + ringCount) & 31;
+                if (ringCount == 32) ringHead = (ringHead + 1) & 31;
+                else ringCount++;
+                ring[tail] = ev;
+            }
+        }
+        catch (Exception ex) { log.Error(ex, "Error in PlayEmote detour."); }
+        return result;
+    }
+
+    private void OnUpdate(IFramework _)
+    {
+        var now = Environment.TickCount64;
+        if (pendingRestore is null && pendingProximity is null && pendingReplies.Count == 0 && Volatile.Read(ref ringCount) == 0 && now < nextScanMs)
             return;
+
+        if (pendingRestore is { } r && now >= r.RestoreAtMs)
+        {
+            pendingRestore = null;
+            var ts = TargetSystem.Instance();
+            var cur = ts is not null ? ts->GetHardTarget() : null;
+            if (ts is not null && cur is not null && cur->EntityId == r.ReactedEntityId)
+            {
+                var gom = GameObjectManager.Instance();
+                ts->SetHardTarget(r.PrevObjectId.ObjectId != 0 && gom is not null ? gom->Objects.GetObjectByGameObjectId(r.PrevObjectId) : null);
+            }
         }
 
-        if (!playerAvailable)
+        if (Volatile.Read(ref ringCount) > 0) DrainRing();
+        if (pendingReplies.Count > 0) ProcessPendingReplies(now);
+        if (pendingProximity is not null) ProcessPendingProximity(now);
+        if (now < nextScanMs) return;
+
+        nextScanMs = now + ScanIntervalMs;
+        var available = TryGetAvailableLocalPlayer(out var local, out var pause);
+        ReplyStatusText = !IsHookActive ? "Hook Failed" : !cfg.ReplyEnabled ? "Disabled" : available ? "Active" : pause;
+
+        if (!cfg.Enabled || !available)
         {
             pendingProximity = null;
-            StatusText = availabilityStatus;
+            StatusText = !cfg.Enabled ? "Disabled" : pause;
             MatchingPlayersInRangeCount = 0;
             return;
         }
 
         StatusText = "Active";
-        ScanAndReact(localPlayer!, now);
+        ScanAndReact(local, now);
     }
 
-    private static TimeSpan ComputeDelay(bool randomize, float minSeconds, float maxSeconds)
+    private void DrainRing()
     {
-        var min = Math.Clamp(minSeconds, 0f, 30f);
-        var max = Math.Clamp(maxSeconds, 0f, 30f);
-        if (!randomize || max <= min)
-            return TimeSpan.FromSeconds(min);
-
-        return TimeSpan.FromSeconds(min + (Random.Shared.NextDouble() * (max - min)));
-    }
-
-    private static TimeSpan GetRestoreTargetDelay()
-    {
-        return TimeSpan.FromMilliseconds(Random.Shared.Next(RestoreTargetMinDelayMs, RestoreTargetMaxDelayMs + 1));
-    }
-
-    private void UpdateReplyStatus(bool playerAvailable, string availabilityStatus)
-    {
-        if (!emoteListener.IsHookActive)
+        while (true)
         {
-            ReplyStatusText = "Hook Failed";
-            return;
-        }
-
-        if (!configuration.ReplyEnabled)
-        {
-            ReplyStatusText = "Disabled";
-            return;
-        }
-
-        ReplyStatusText = playerAvailable ? "Active" : availabilityStatus;
-    }
-
-    private void DrainIncomingEmotes()
-    {
-        while (emoteListener.TryDequeue(out var incoming))
-        {
-            if (!configuration.ReplyEnabled)
-                continue;
-
-            if (configuration.ReplyIgnoreMotionOnly && incoming.WasMotionOnly)
-                continue;
-
-            var delay = ComputeDelay(
-                configuration.ReplyRandomizeDelay,
-                configuration.ReplyDelayMinSeconds,
-                configuration.ReplyDelayMaxSeconds);
-            var pending = new PendingReply(
-                incoming.SenderEntityId,
-                incoming.EmoteId,
-                incoming.WasMotionOnly,
-                incoming.ReceivedUtc + delay);
-
-            var existingIndex = pendingReplies.FindIndex(p => p.SenderEntityId == incoming.SenderEntityId);
-            if (existingIndex >= 0)
+            ReplyItem ev;
+            lock (ringLock)
             {
-                pendingReplies[existingIndex] = pending;
+                if (ringCount == 0) return;
+                ev = ring[ringHead];
+                ringHead = (ringHead + 1) & 31;
+                ringCount--;
             }
-            else
+
+            if (!cfg.ReplyEnabled || (cfg.ReplyIgnoreMotionOnly && ev.Motion)) continue;
+            var item = ev with { TimeMs = ev.TimeMs + ComputeDelayMs(cfg.ReplyRandomizeDelay, cfg.ReplyDelayMinSeconds, cfg.ReplyDelayMaxSeconds) };
+            var replaced = false;
+            for (var i = 0; i < pendingReplies.Count; i++)
             {
-                pendingReplies.Add(pending);
+                if (pendingReplies[i].SenderId == ev.SenderId) { pendingReplies[i] = item; replaced = true; break; }
             }
+            if (!replaced) pendingReplies.Add(item);
         }
     }
 
-    private void ProcessPendingReplies(DateTime now)
+    private void ProcessPendingReplies(long now)
     {
-        if (pendingReplies.Count == 0)
-            return;
-
+        var cm = CharacterManager.Instance();
         for (var i = pendingReplies.Count - 1; i >= 0; i--)
         {
-            var pending = pendingReplies[i];
-            if (now < pending.ExecuteAtUtc)
-                continue;
-
+            var p = pendingReplies[i];
+            if (now < p.TimeMs) continue;
             pendingReplies.RemoveAt(i);
 
-            if (!configuration.ReplyEnabled)
-                continue;
+            if (!cfg.ReplyEnabled || cm is null || !TryGetAvailableLocalPlayer(out var local, out _)) continue;
+            if (now - lastReplyGlobalMs < Ms(cfg.ReplyGlobalCooldownSeconds)) continue;
+            if (replyCooldowns.TryGetValue(p.SenderId, out var lastMs) && now - lastMs < Ms(cfg.ReplyPerPlayerCooldownSeconds)) continue;
 
-            if (!IsPlayerAvailableToEmote(out var localPlayer, out _))
-                continue;
+            var maxRange = MathF.Max(1f, cfg.ReplyMaxDistanceYalms);
+            var sender = cm->LookupBattleCharaByEntityId(p.SenderId);
+            if (!IsEligibleTarget(local, sender, maxRange * maxRange, cfg.ReplyApplyRaceGenderFilter)) continue;
 
-            var globalCooldown = TimeSpan.FromSeconds(MathF.Max(0f, configuration.ReplyGlobalCooldownSeconds));
-            if ((now - lastReplyGlobalUtc) < globalCooldown)
-                continue;
+            var cmd = ResolveReplyCommand(p.EmoteId);
+            if (cmd is null) continue;
 
-            var perPlayerCooldown = TimeSpan.FromSeconds(MathF.Max(0f, configuration.ReplyPerPlayerCooldownSeconds));
-            if (replyPlayerCooldowns.TryGetValue(pending.SenderEntityId, out var lastPlayerReplyUtc)
-                && (now - lastPlayerReplyUtc) < perPlayerCooldown)
+            var motion = cfg.ReplyMotionMode switch { ReplyMotionMode.AlwaysMotion => true, ReplyMotionMode.NeverMotion => false, _ => p.Motion };
+            if (TryTargetAndEmote(sender, cmd, motion, now, out var name))
             {
-                continue;
-            }
-
-            if (objectTable.SearchByEntityId(pending.SenderEntityId) is not IPlayerCharacter sender)
-                continue;
-
-            if (sender.EntityId == localPlayer!.EntityId || !sender.IsTargetable || sender.CurrentHp == 0)
-                continue;
-
-            var maxDistanceYalms = MathF.Max(1.0f, configuration.ReplyMaxDistanceYalms);
-            var distance = Vector3.Distance(localPlayer.Position, sender.Position);
-            if (distance > maxDistanceYalms)
-                continue;
-
-            if (configuration.ReplyApplyRaceGenderFilter && !MatchesFilter(sender))
-                continue;
-
-            var replyCommand = ResolveReplyCommand(pending.EmoteId, out var usedSameEmote);
-            if (replyCommand is null)
-                continue;
-
-            var motionOnly = configuration.ReplyMotionMode switch
-            {
-                ReplyMotionMode.MatchSender => pending.WasMotionOnly,
-                ReplyMotionMode.AlwaysMotion => true,
-                ReplyMotionMode.NeverMotion => false,
-                _ => pending.WasMotionOnly,
-            };
-
-            var previousTargetEntityId = targetManager.Target?.EntityId ?? 0;
-            var senderEntityId = sender.EntityId;
-            var senderName = sender.Name.TextValue;
-
-            targetManager.Target = sender;
-
-            if (emoteExecutor.ExecuteEmoteCommand(replyCommand, motionOnly))
-            {
-                lastReplyGlobalUtc = now;
-                replyPlayerCooldowns[senderEntityId] = now;
-                LastRepliedPlayerName = senderName;
-                LastReplyCommand = EmoteExecutor.NormalizeEmoteCommand(replyCommand, motionOnly) ?? replyCommand;
-                LastReplyUtc = now;
-
-                if (configuration.RestorePreviousTarget && previousTargetEntityId != senderEntityId)
-                {
-                    pendingRestore = new PendingTargetRestore(
-                        now + GetRestoreTargetDelay(),
-                        senderEntityId,
-                        previousTargetEntityId);
-                }
-
-                log.Debug($"Replied to {senderName} (emoteId={pending.EmoteId}, same={usedSameEmote}) with '{LastReplyCommand}'.");
-                // Fire at most one reply per framework tick.
+                lastReplyGlobalMs = lastReplyMs = now;
+                replyCooldowns[p.SenderId] = now;
+                LastRepliedPlayerName = name;
+                LastReplyCommand = EmoteExecutor.NormalizeEmoteCommand(cmd, motion) ?? cmd;
                 return;
             }
         }
     }
 
-    private string? ResolveReplyCommand(uint rawEmoteId, out bool usedSameEmote)
+    private void ProcessPendingProximity(long now)
     {
-        usedSameEmote = false;
+        if (pendingProximity is not { } p) return;
+        if (!cfg.Enabled || !TryGetAvailableLocalPlayer(out var local, out _)) { pendingProximity = null; return; }
+        if (now < p.ExecuteAtMs) return;
+        pendingProximity = null;
 
-        if (configuration.ReplyWithSameEmoteIfOwned)
+        var cm = CharacterManager.Instance();
+        if (cm is null || now - lastGlobalMs < Ms(cfg.GlobalCooldownSeconds)) return;
+
+        var range = MathF.Max(0.5f, cfg.RangeYalms);
+        var candidate = cm->LookupBattleCharaByEntityId(p.TargetId);
+        if (!IsEligibleTarget(local, candidate, range * range, applyFilter: true)) return;
+
+        ref var st = ref CollectionsMarshal.GetValueRefOrNullRef(tracked, p.TargetId);
+        if (!Unsafe.IsNullRef(ref st) && ((cfg.RequireLeaveRange && st.StillInRange) || now - st.LastReactedMs < Ms(cfg.PerPlayerCooldownSeconds)))
+            return;
+
+        ExecuteProximity(candidate, now);
+    }
+
+    private void ScanAndReact(BattleChara* local, long now)
+    {
+        var cm = CharacterManager.Instance();
+        if (cm is null) return;
+
+        var range = MathF.Max(0.5f, cfg.RangeYalms);
+        var rangeSq = range * range;
+        var leaveRangeSq = (range + LeaveRangeHysteresisYalms) * (range + LeaveRangeHysteresisYalms);
+        var playerCdMs = Ms(cfg.PerPlayerCooldownSeconds);
+        var canFireGlobal = now - lastGlobalMs >= Ms(cfg.GlobalCooldownSeconds);
+        var epoch = ++scanEpoch;
+
+        var localId = local->EntityId;
+        var localPos = local->Position;
+        var charas = cm->BattleCharas;
+        var count = 0;
+        BattleChara* best = null;
+        var bestDistSq = float.MaxValue;
+        var pendingTargetId = pendingProximity?.TargetId ?? 0;
+        var pendingStillInRange = false;
+
+        for (var i = 0; i < charas.Length; i++)
         {
-            if (emoteExecutor.TryResolvePlayableEmote(rawEmoteId, out var entry, out var emoteRow)
-                && emoteExecutor.IsEmoteOwned(emoteRow))
+            var c = charas[i].Value;
+            if (c is null || c->ObjectKind != ObjectKind.Pc || c->EntityId == localId || c->Health == 0 || !MatchesFilter(c))
+                continue;
+
+            var distSq = DistSq(localPos, c->Position);
+            var id = c->EntityId;
+            ref var st = ref CollectionsMarshal.GetValueRefOrNullRef(tracked, id);
+            var hasTrack = !Unsafe.IsNullRef(ref st);
+            if (hasTrack)
             {
-                usedSameEmote = true;
+                st.LastSeenEpoch = epoch;
+                if (st.StillInRange && distSq > leaveRangeSq) st.StillInRange = false;
+            }
+
+            if (distSq > rangeSq || !c->GetIsTargetable()) continue;
+
+            count++;
+            if (id == pendingTargetId) pendingStillInRange = true;
+            if (!canFireGlobal) continue;
+            if (hasTrack && ((cfg.RequireLeaveRange && st.StillInRange) || now - st.LastReactedMs < playerCdMs)) continue;
+
+            if (distSq < bestDistSq) { bestDistSq = distSq; best = c; }
+        }
+
+        for (var i = inRangeKeys.Count - 1; i >= 0; i--)
+        {
+            ref var st = ref CollectionsMarshal.GetValueRefOrNullRef(tracked, inRangeKeys[i]);
+            if (Unsafe.IsNullRef(ref st) || !st.StillInRange || st.LastSeenEpoch != epoch)
+            {
+                if (!Unsafe.IsNullRef(ref st)) st.StillInRange = false;
+                inRangeKeys[i] = inRangeKeys[^1];
+                inRangeKeys.RemoveAt(inRangeKeys.Count - 1);
+            }
+        }
+
+        MatchingPlayersInRangeCount = count;
+        if (pendingProximity is not null) { if (pendingStillInRange) return; pendingProximity = null; }
+        if (best is null) return;
+        if (EmoteExecutor.NormalizeEmoteCommand(cfg.EmoteCommand, cfg.MotionOnly) is null) { StatusText = "Paused (Invalid Emote)"; return; }
+
+        var delayMs = ComputeDelayMs(cfg.ProximityRandomizeDelay, cfg.ProximityDelayMinSeconds, cfg.ProximityDelayMaxSeconds);
+        if (delayMs <= 0) ExecuteProximity(best, now);
+        else pendingProximity = new PendingProximity(best->EntityId, now + delayMs);
+    }
+
+    private void ExecuteProximity(BattleChara* target, long now)
+    {
+        if (EmoteExecutor.NormalizeEmoteCommand(cfg.EmoteCommand, cfg.MotionOnly) is null) { StatusText = "Paused (Invalid Emote)"; return; }
+        if (!TryTargetAndEmote(target, cfg.EmoteCommand, cfg.MotionOnly, now, out var name)) return;
+
+        var id = target->EntityId;
+        lastGlobalMs = lastReactionMs = now;
+        LastReactedPlayerName = name;
+
+        ref var st = ref CollectionsMarshal.GetValueRefOrAddDefault(tracked, id, out _);
+        if (!st.StillInRange) inRangeKeys.Add(id);
+        st.LastReactedMs = now;
+        st.LastSeenEpoch = scanEpoch;
+        st.StillInRange = true;
+    }
+
+    private bool TryTargetAndEmote(BattleChara* target, string cmd, bool motionOnly, long now, out string targetName)
+    {
+        targetName = string.Empty;
+        var ts = TargetSystem.Instance();
+        if (ts is null) return false;
+
+        var prev = ts->GetHardTarget();
+        var prevId = prev is not null ? prev->GetGameObjectId() : default;
+        var targetId = target->EntityId;
+
+        ts->SetHardTarget((GameObject*)target);
+        if (!executor.ExecuteEmoteCommand(cmd, motionOnly)) return false;
+
+        targetName = target->NameString;
+        if (cfg.RestorePreviousTarget && (prev is null || prev->EntityId != targetId))
+            pendingRestore = new PendingRestore(now + Random.Shared.Next(150, 351), targetId, prevId);
+        return true;
+    }
+
+    private string? ResolveReplyCommand(uint rawEmoteId)
+    {
+        if (cfg.ReplyWithSameEmoteIfOwned)
+        {
+            if (executor.TryResolvePlayableEmote(rawEmoteId, out var entry, out var row) && executor.IsEmoteOwned(row))
                 return entry.Command;
-            }
-
-            if (configuration.ReplyUnownedBehavior == ReplyFallbackBehavior.DoNotReply)
-                return null;
+            if (cfg.ReplyUnownedBehavior == ReplyFallbackBehavior.DoNotReply) return null;
         }
-
-        return EmoteExecutor.NormalizeEmoteCommand(configuration.ReplyFallbackEmoteCommand, motionOnly: false) is null
-            ? null
-            : configuration.ReplyFallbackEmoteCommand;
+        return EmoteExecutor.NormalizeEmoteCommand(cfg.ReplyFallbackEmoteCommand, false) is null ? null : cfg.ReplyFallbackEmoteCommand;
     }
 
-    private void ProcessPendingTargetRestore(DateTime now)
+    private bool IsEligibleTarget(BattleChara* local, BattleChara* target, float maxDistSq, bool applyFilter)
+        => target is not null && target->ObjectKind == ObjectKind.Pc && target->EntityId != local->EntityId && target->Health != 0
+            && (!applyFilter || MatchesFilter(target)) && DistSq(local->Position, target->Position) <= maxDistSq && target->GetIsTargetable();
+
+    [MethodImpl(MethodImplOptions.AggressiveInlining)]
+    private bool MatchesFilter(BattleChara* c)
     {
-        if (pendingRestore is not { } restore)
-            return;
-
-        if (now < restore.RestoreAtUtc)
-            return;
-
-        pendingRestore = null;
-
-        // Only restore if the user hasn't manually switched away from the player we targeted.
-        if (targetManager.Target?.EntityId != restore.ReactedTargetEntityId)
-            return;
-
-        IGameObject? previousObj = null;
-        if (restore.PreviousTargetEntityId != 0)
-        {
-            previousObj = objectTable.SearchByEntityId(restore.PreviousTargetEntityId);
-        }
-
-        targetManager.Target = previousObj;
+        ref readonly var cust = ref c->DrawData.CustomizeData;
+        return (cfg.TargetRace == TargetRace.Any || cust.Race == (byte)cfg.TargetRace)
+            && (cfg.TargetGender == TargetGender.Any || cust.Sex == (byte)cfg.TargetGender);
     }
 
-    private bool IsPlayerAvailableToEmote(out IPlayerCharacter? localPlayer, out string status)
+    private bool TryGetAvailableLocalPlayer(out BattleChara* local, out string status)
     {
-        localPlayer = objectTable.LocalPlayer;
-        if (localPlayer is null)
-        {
-            status = "Not Logged In";
-            return false;
-        }
-
-        if (localPlayer.CurrentHp == 0 || condition[ConditionFlag.Unconscious])
-        {
-            status = "Paused (Unconscious)";
-            return false;
-        }
-
-        if (condition[ConditionFlag.InCombat])
-        {
-            status = "Paused (In Combat)";
-            return false;
-        }
-
-        if (localPlayer.IsCasting)
-        {
-            status = "Paused (Casting)";
-            return false;
-        }
-
-        foreach (var flag in BlockingConditionFlags)
-        {
-            if (condition[flag])
-            {
-                status = "Paused (Busy)";
-                return false;
-            }
-        }
-
-        if (configuration.SkipWhileMounted)
-        {
-            foreach (var flag in MountedConditionFlags)
-            {
-                if (condition[flag])
-                {
-                    status = "Paused (Mounted)";
-                    return false;
-                }
-            }
-        }
+        local = Control.GetLocalPlayer();
+        var c = Conditions.Instance();
+        if (local is null || c is null) { status = "Not Logged In"; return false; }
+        if (local->Health == 0 || c->Dead) { status = "Paused (Unconscious)"; return false; }
+        if (c->InCombat) { status = "Paused (In Combat)"; return false; }
+        if (c->Casting || local->IsCasting) { status = "Paused (Casting)"; return false; }
+        if (c->BetweenAreas || c->BetweenAreas51 || c->WatchingCutscene || c->WatchingCutscene78
+            || c->OccupiedInCutSceneEvent || c->OccupiedInQuestEvent || c->OccupiedInEvent
+            || c->OccupiedSummoningBell || c->Occupied33 || c->Occupied39
+            || c->Crafting || c->PreparingToCraft || c->ExecutingCraftingAction
+            || c->Gathering || c->ExecutingGatheringAction || c->BeingMoved || c->LoggingOut)
+        { status = "Paused (Busy)"; return false; }
+        if (cfg.SkipWhileMounted && (c->Mounted || c->RidingPillion || c->Mounting || c->Mounting71))
+        { status = "Paused (Mounted)"; return false; }
 
         status = "Active";
         return true;
     }
 
-    private void ScanAndReact(IPlayerCharacter localPlayer, DateTime now)
+    [MethodImpl(MethodImplOptions.AggressiveInlining)]
+    private static float DistSq(Vector3 a, Vector3 b) { float dx = a.X - b.X, dy = a.Y - b.Y, dz = a.Z - b.Z; return dx * dx + dy * dy + dz * dz; }
+
+    [MethodImpl(MethodImplOptions.AggressiveInlining)]
+    private static long Ms(float seconds) => (long)(MathF.Max(0f, seconds) * 1000f);
+
+    private static long ComputeDelayMs(bool randomize, float minSec, float maxSec)
     {
-        var triggerRangeYalms = MathF.Max(0.5f, configuration.RangeYalms);
-        var leaveRangeYalms = triggerRangeYalms + LeaveRangeHysteresisYalms;
-        var globalCooldown = TimeSpan.FromSeconds(MathF.Max(0f, configuration.GlobalCooldownSeconds));
-        var perPlayerCooldown = TimeSpan.FromSeconds(MathF.Max(0f, configuration.PerPlayerCooldownSeconds));
-        var canFireGlobal = (now - lastGlobalReactionUtc) >= globalCooldown;
-
-        var seenEntityIds = new HashSet<uint>();
-        var matchingCount = 0;
-
-        IPlayerCharacter? bestCandidate = null;
-        var bestDistance = float.MaxValue;
-
-        foreach (var gameObject in objectTable)
-        {
-            if (gameObject is not IPlayerCharacter player)
-                continue;
-
-            if (player.EntityId == localPlayer.EntityId)
-                continue;
-
-            if (!player.IsTargetable || player.CurrentHp == 0)
-                continue;
-
-            if (!MatchesFilter(player))
-                continue;
-
-            var distance = Vector3.Distance(localPlayer.Position, player.Position);
-            seenEntityIds.Add(player.EntityId);
-
-            var hasTracking = trackedPlayers.TryGetValue(player.EntityId, out var tracking);
-            if (hasTracking && tracking!.StillInRange && distance > leaveRangeYalms)
-            {
-                tracking.StillInRange = false;
-            }
-
-            if (distance > triggerRangeYalms)
-                continue;
-
-            matchingCount++;
-
-            if (!canFireGlobal)
-                continue;
-
-            if (hasTracking)
-            {
-                if (configuration.RequireLeaveRange && tracking!.StillInRange)
-                    continue;
-
-                if ((now - tracking!.LastReactedUtc) < perPlayerCooldown)
-                    continue;
-            }
-
-            if (distance < bestDistance)
-            {
-                bestDistance = distance;
-                bestCandidate = player;
-            }
-        }
-
-        // Clear StillInRange for players who are no longer visible in the object table.
-        foreach (var (entityId, tracking) in trackedPlayers)
-        {
-            if (tracking.StillInRange && !seenEntityIds.Contains(entityId))
-            {
-                tracking.StillInRange = false;
-            }
-        }
-
-        MatchingPlayersInRangeCount = matchingCount;
-
-        if (pendingProximity is { } existingPending)
-        {
-            if (!seenEntityIds.Contains(existingPending.TargetEntityId))
-            {
-                pendingProximity = null;
-            }
-            else if (objectTable.SearchByEntityId(existingPending.TargetEntityId) is IPlayerCharacter pendingPlayer
-                && Vector3.Distance(localPlayer.Position, pendingPlayer.Position) <= triggerRangeYalms)
-            {
-                return;
-            }
-            else
-            {
-                pendingProximity = null;
-            }
-        }
-
-        if (bestCandidate is null)
-            return;
-
-        if (string.IsNullOrWhiteSpace(EmoteExecutor.NormalizeEmoteCommand(configuration.EmoteCommand, configuration.MotionOnly)))
-        {
-            StatusText = "Paused (Invalid Emote)";
-            return;
-        }
-
-        var delay = ComputeDelay(
-            configuration.ProximityRandomizeDelay,
-            configuration.ProximityDelayMinSeconds,
-            configuration.ProximityDelayMaxSeconds);
-
-        if (delay <= TimeSpan.Zero)
-        {
-            ExecuteProximityReaction(bestCandidate, bestDistance, now);
-        }
-        else
-        {
-            pendingProximity = new PendingProximityReaction(bestCandidate.EntityId, now + delay);
-            log.Debug($"Scheduled reaction to {bestCandidate.Name.TextValue} in {delay.TotalSeconds:F2}s.");
-        }
-    }
-
-    private void ProcessPendingProximityReaction(DateTime now)
-    {
-        if (pendingProximity is not { } pending)
-            return;
-
-        if (!configuration.Enabled || !IsPlayerAvailableToEmote(out var localPlayer, out _))
-        {
-            pendingProximity = null;
-            return;
-        }
-
-        if (now < pending.ExecuteAtUtc)
-            return;
-
-        pendingProximity = null;
-
-        var globalCooldown = TimeSpan.FromSeconds(MathF.Max(0f, configuration.GlobalCooldownSeconds));
-        if ((now - lastGlobalReactionUtc) < globalCooldown)
-            return;
-
-        if (objectTable.SearchByEntityId(pending.TargetEntityId) is not IPlayerCharacter candidate)
-            return;
-
-        if (candidate.EntityId == localPlayer!.EntityId || !candidate.IsTargetable || candidate.CurrentHp == 0)
-            return;
-
-        if (!MatchesFilter(candidate))
-            return;
-
-        var distance = Vector3.Distance(localPlayer.Position, candidate.Position);
-        var triggerRangeYalms = MathF.Max(0.5f, configuration.RangeYalms);
-        if (distance > triggerRangeYalms)
-            return;
-
-        if (trackedPlayers.TryGetValue(candidate.EntityId, out var tracking))
-        {
-            var perPlayerCooldown = TimeSpan.FromSeconds(MathF.Max(0f, configuration.PerPlayerCooldownSeconds));
-            if (configuration.RequireLeaveRange && tracking.StillInRange)
-                return;
-
-            if ((now - tracking.LastReactedUtc) < perPlayerCooldown)
-                return;
-        }
-
-        if (string.IsNullOrWhiteSpace(EmoteExecutor.NormalizeEmoteCommand(configuration.EmoteCommand, configuration.MotionOnly)))
-        {
-            StatusText = "Paused (Invalid Emote)";
-            return;
-        }
-
-        ExecuteProximityReaction(candidate, distance, now);
-    }
-
-    private void ExecuteProximityReaction(IPlayerCharacter candidate, float distanceYalms, DateTime now)
-    {
-        var previousTargetEntityId = targetManager.Target?.EntityId ?? 0;
-        var reactedTargetEntityId = candidate.EntityId;
-        var targetName = candidate.Name.TextValue;
-
-        targetManager.Target = candidate;
-
-        if (emoteExecutor.ExecuteEmoteCommand(configuration.EmoteCommand, configuration.MotionOnly))
-        {
-            lastGlobalReactionUtc = now;
-            LastReactedPlayerName = targetName;
-            LastReactionUtc = now;
-
-            if (!trackedPlayers.TryGetValue(reactedTargetEntityId, out var state))
-            {
-                state = new PlayerTrackingState();
-                trackedPlayers[reactedTargetEntityId] = state;
-            }
-
-            state.LastReactedUtc = now;
-            state.StillInRange = true;
-
-            if (configuration.RestorePreviousTarget && previousTargetEntityId != reactedTargetEntityId)
-            {
-                pendingRestore = new PendingTargetRestore(
-                    now + GetRestoreTargetDelay(),
-                    reactedTargetEntityId,
-                    previousTargetEntityId);
-            }
-
-            log.Debug($"Reacted to {targetName} ({distanceYalms * 3.0f:F1} ft) with '{configuration.EmoteCommand}'.");
-        }
-    }
-
-    private bool MatchesFilter(IPlayerCharacter player)
-    {
-        var customize = player.Customize;
-        const int raceIndex = (int)CustomizeIndex.Race;
-        const int genderIndex = (int)CustomizeIndex.Gender;
-
-        if (customize.Length <= Math.Max(raceIndex, genderIndex))
-            return false;
-
-        if (configuration.TargetRace != TargetRace.Any)
-        {
-            if (customize[raceIndex] != (byte)configuration.TargetRace)
-                return false;
-        }
-
-        if (configuration.TargetGender != TargetGender.Any)
-        {
-            if (customize[genderIndex] != (byte)configuration.TargetGender)
-                return false;
-        }
-
-        return true;
+        var min = Math.Clamp(minSec, 0f, 30f);
+        var max = Math.Clamp(maxSec, 0f, 30f);
+        return (long)(((!randomize || max <= min) ? min : min + Random.Shared.NextDouble() * (max - min)) * 1000.0);
     }
 
     public void Dispose()
     {
-        framework.Update -= OnFrameworkUpdate;
+        framework.Update -= OnUpdate;
         clientState.TerritoryChanged -= OnTerritoryChanged;
-        trackedPlayers.Clear();
-        replyPlayerCooldowns.Clear();
-        pendingReplies.Clear();
-        pendingProximity = null;
-        pendingRestore = null;
+        IsHookActive = false;
+        playEmoteHook?.Dispose();
+        playEmoteHook = null;
+        ResetCooldowns();
     }
 }

@@ -7,598 +7,216 @@ namespace Reactionary.Windows;
 
 public sealed class ConfigWindow : Window, IDisposable
 {
-    private static readonly TargetRace[] AllRaces = Enum.GetValues<TargetRace>();
-    private static readonly TargetGender[] AllGenders = Enum.GetValues<TargetGender>();
-    private static readonly ReplyFallbackBehavior[] AllFallbackBehaviors = Enum.GetValues<ReplyFallbackBehavior>();
-    private static readonly ReplyMotionMode[] AllReplyMotionModes = Enum.GetValues<ReplyMotionMode>();
+    private static readonly Vector4 Green = new(0.35f, 0.85f, 0.45f, 1f);
+    private static readonly Vector4 Yellow = new(0.95f, 0.80f, 0.30f, 1f);
+    private static readonly Vector4 Red = new(0.90f, 0.40f, 0.40f, 1f);
+    private static readonly Vector4 Muted = new(0.65f, 0.65f, 0.65f, 1f);
 
-    private static readonly Vector4 ColorGreen = new(0.35f, 0.85f, 0.45f, 1.0f);
-    private static readonly Vector4 ColorYellow = new(0.95f, 0.80f, 0.30f, 1.0f);
-    private static readonly Vector4 ColorRed = new(0.90f, 0.40f, 0.40f, 1.0f);
-    private static readonly Vector4 ColorMuted = new(0.65f, 0.65f, 0.65f, 1.0f);
+    private readonly Configuration cfg;
+    private readonly EmoteExecutor executor;
+    private readonly ReactionEngine engine;
+    private string proxSearch = string.Empty, replySearch = string.Empty, feedback = string.Empty;
+    private bool feedbackIsError;
 
-    private readonly Configuration configuration;
-    private readonly EmoteExecutor emoteExecutor;
-    private readonly ReactionEngine reactionEngine;
-
-    private string proximityEmoteSearch = string.Empty;
-    private string replyEmoteSearch = string.Empty;
-    private string testFeedback = string.Empty;
-    private bool testFeedbackIsError;
-
-    public ConfigWindow(
-        Configuration configuration,
-        EmoteExecutor emoteExecutor,
-        ReactionEngine reactionEngine)
+    public ConfigWindow(Configuration cfg, EmoteExecutor executor, ReactionEngine engine)
         : base("Reactionary Settings###ReactionaryConfig")
     {
-        this.configuration = configuration;
-        this.emoteExecutor = emoteExecutor;
-        this.reactionEngine = reactionEngine;
-
+        this.cfg = cfg;
+        this.executor = executor;
+        this.engine = engine;
         Size = new Vector2(490, 560);
         SizeCondition = ImGuiCond.FirstUseEver;
-        SizeConstraints = new WindowSizeConstraints
-        {
-            MinimumSize = new Vector2(400, 440),
-            MaximumSize = new Vector2(float.MaxValue, float.MaxValue),
-        };
+        SizeConstraints = new WindowSizeConstraints { MinimumSize = new Vector2(400, 440), MaximumSize = new Vector2(float.MaxValue, float.MaxValue) };
     }
 
-    public void Dispose()
-    {
-    }
+    public void Dispose() { }
 
     public override void Draw()
     {
         var changed = false;
-
         if (ImGui.BeginTabBar("ReactionaryTabs"))
         {
-            if (ImGui.BeginTabItem("Proximity Auto-Emote"))
-            {
-                ImGui.Spacing();
-                DrawProximityTab(ref changed);
-                ImGui.EndTabItem();
-            }
-
-            if (ImGui.BeginTabItem("Emote Reply"))
-            {
-                ImGui.Spacing();
-                DrawReplyTab(ref changed);
-                ImGui.EndTabItem();
-            }
-
+            if (ImGui.BeginTabItem("Proximity Auto-Emote")) { ImGui.Spacing(); DrawProximityTab(ref changed); ImGui.EndTabItem(); }
+            if (ImGui.BeginTabItem("Emote Reply")) { ImGui.Spacing(); DrawReplyTab(ref changed); ImGui.EndTabItem(); }
             ImGui.EndTabBar();
         }
 
-        ImGui.Spacing();
-        ImGui.Separator();
-        ImGui.Spacing();
-        DrawSharedFooter(ref changed);
+        Section("Shared Settings");
+        changed |= ImGui.Checkbox("Skip while mounted", ref cfg.SkipWhileMounted);
+        changed |= ImGui.Checkbox("Restore previous target after emoting", ref cfg.RestorePreviousTarget);
 
-        if (changed)
-        {
-            configuration.Save();
-        }
+        ImGui.Spacing();
+        if (ImGui.Button("Reset All Cooldowns")) { engine.ResetCooldowns(); feedback = "All cooldowns cleared."; feedbackIsError = false; }
+        if (feedback.Length > 0) { ImGui.SameLine(); ImGui.TextColored(feedbackIsError ? Red : Green, feedback); }
+        if (changed) cfg.Save();
     }
 
     private void DrawProximityTab(ref bool changed)
     {
-        var enabled = configuration.Enabled;
-        if (ImGui.Checkbox("Enable Auto-Emote", ref enabled))
-        {
-            configuration.Enabled = enabled;
-            changed = true;
-        }
-
+        changed |= ImGui.Checkbox("Enable Auto-Emote", ref cfg.Enabled);
         ImGui.SameLine();
-        DrawStatusBadge(reactionEngine.StatusText);
+        DrawStatus(engine.StatusText);
 
-        ImGui.TextColored(
-            ColorMuted,
-            $"Matching players in range: {reactionEngine.MatchingPlayersInRangeCount}");
+        ImGui.TextColored(Muted, $"Matching players in range: {engine.MatchingPlayersInRangeCount}");
+        ImGui.TextColored(Muted, engine.LastReactionElapsedSeconds is { } s && engine.LastReactedPlayerName.Length > 0
+            ? $"Last reacted to: {engine.LastReactedPlayerName} ({s:F0}s ago)" : "Last reacted to: None yet");
 
-        if (!string.IsNullOrEmpty(reactionEngine.LastReactedPlayerName) && reactionEngine.LastReactionUtc is { } lastUtc)
-        {
-            var elapsed = DateTime.UtcNow - lastUtc;
-            ImGui.TextColored(
-                ColorMuted,
-                $"Last reacted to: {reactionEngine.LastReactedPlayerName} ({elapsed.TotalSeconds:F0}s ago)");
-        }
-        else
-        {
-            ImGui.TextColored(ColorMuted, "Last reacted to: None yet");
-        }
+        Section("Target Filter");
+        var raceIdx = (int)cfg.TargetRace;
+        if (Combo("Target Race", ref raceIdx, Configuration.RaceNames)) { cfg.TargetRace = (TargetRace)raceIdx; changed = true; }
+        var genderIdx = (int)cfg.TargetGender + 1;
+        if (Combo("Target Gender", ref genderIdx, Configuration.GenderNames)) { cfg.TargetGender = (TargetGender)(genderIdx - 1); changed = true; }
 
-        ImGui.Spacing();
-        ImGui.Separator();
-        ImGui.Spacing();
+        Section("Emote Settings");
+        changed |= DrawEmoteControls("Select Emote", "Emote Command", "prox", "/pet", ref cfg.EmoteCommand, ref proxSearch);
+        changed |= ImGui.Checkbox("Motion Only (no chat message)", ref cfg.MotionOnly);
+        if (ImGui.Button("Test Emote on Current Target")) RunTest(cfg.EmoteCommand, cfg.MotionOnly);
 
-        ImGui.TextUnformatted("Target Filter");
-        ImGui.Spacing();
-
-        ImGui.SetNextItemWidth(220);
-        var currentRaceLabel = Configuration.GetRaceDisplayName(configuration.TargetRace);
-        if (ImGui.BeginCombo("Target Race", currentRaceLabel))
-        {
-            foreach (var race in AllRaces)
-            {
-                var isSelected = race == configuration.TargetRace;
-                if (ImGui.Selectable(Configuration.GetRaceDisplayName(race), isSelected))
-                {
-                    configuration.TargetRace = race;
-                    changed = true;
-                }
-
-                if (isSelected)
-                {
-                    ImGui.SetItemDefaultFocus();
-                }
-            }
-
-            ImGui.EndCombo();
-        }
-
-        ImGui.SetNextItemWidth(220);
-        var currentGenderLabel = Configuration.GetGenderDisplayName(configuration.TargetGender);
-        if (ImGui.BeginCombo("Target Gender", currentGenderLabel))
-        {
-            foreach (var gender in AllGenders)
-            {
-                var isSelected = gender == configuration.TargetGender;
-                if (ImGui.Selectable(Configuration.GetGenderDisplayName(gender), isSelected))
-                {
-                    configuration.TargetGender = gender;
-                    changed = true;
-                }
-
-                if (isSelected)
-                {
-                    ImGui.SetItemDefaultFocus();
-                }
-            }
-
-            ImGui.EndCombo();
-        }
-
-        ImGui.Spacing();
-        ImGui.Separator();
-        ImGui.Spacing();
-
-        ImGui.TextUnformatted("Emote Settings");
-        ImGui.Spacing();
-
-        var command = configuration.EmoteCommand;
-        if (DrawEmotePicker("Select Emote", "prox_emote", ref command, ref proximityEmoteSearch))
-        {
-            configuration.EmoteCommand = command;
-            changed = true;
-        }
-
-        ImGui.SetNextItemWidth(280);
-        if (ImGui.InputText("Emote Command", ref command, 128))
-        {
-            configuration.EmoteCommand = command;
-            changed = true;
-        }
-
-        var normalized = EmoteExecutor.NormalizeEmoteCommand(configuration.EmoteCommand, configuration.MotionOnly);
-        if (normalized is null)
-        {
-            ImGui.TextColored(ColorRed, "Enter a valid slash command starting with '/' (e.g. /pet).");
-        }
-
-        var motionOnly = configuration.MotionOnly;
-        if (ImGui.Checkbox("Motion Only (no chat message)", ref motionOnly))
-        {
-            configuration.MotionOnly = motionOnly;
-            changed = true;
-        }
-
-        if (ImGui.Button("Test Emote on Current Target"))
-        {
-            RunManualTest(configuration.EmoteCommand, configuration.MotionOnly);
-        }
-
-        ImGui.Spacing();
-        ImGui.Separator();
-        ImGui.Spacing();
-
-        ImGui.TextUnformatted("Range & Cooldowns");
-        ImGui.Spacing();
-
-        var rangeFeet = configuration.RangeFeet;
-        ImGui.SetNextItemWidth(200);
-        if (ImGui.SliderFloat("Trigger Range (ft)", ref rangeFeet, 3.0f, 60.0f, "%.1f ft"))
-        {
-            configuration.RangeFeet = rangeFeet;
-            changed = true;
-        }
-
+        Section("Range & Cooldowns");
+        changed |= Slider("Trigger Range (ft)", ref cfg.RangeFeet, 3f, 60f, "%.1f ft");
         ImGui.SameLine();
-        ImGui.TextColored(ColorMuted, $"({rangeFeet / 3.0f:F2} yalms)");
-
-        var globalCooldown = configuration.GlobalCooldownSeconds;
-        ImGui.SetNextItemWidth(200);
-        if (ImGui.DragFloat("Global Cooldown (s)", ref globalCooldown, 0.5f, 1.0f, 60.0f, "%.1f s"))
-        {
-            configuration.GlobalCooldownSeconds = Math.Clamp(globalCooldown, 1.0f, 60.0f);
-            changed = true;
-        }
-
-        var perPlayerCooldown = configuration.PerPlayerCooldownSeconds;
-        ImGui.SetNextItemWidth(200);
-        if (ImGui.DragFloat("Per-Player Cooldown (s)", ref perPlayerCooldown, 1.0f, 5.0f, 3600.0f, "%.0f s"))
-        {
-            configuration.PerPlayerCooldownSeconds = Math.Clamp(perPlayerCooldown, 5.0f, 3600.0f);
-            changed = true;
-        }
-
-        var requireLeaveRange = configuration.RequireLeaveRange;
-        if (ImGui.Checkbox("Wait until player leaves range before re-triggering", ref requireLeaveRange))
-        {
-            configuration.RequireLeaveRange = requireLeaveRange;
-            changed = true;
-        }
-
+        ImGui.TextColored(Muted, $"({cfg.RangeYalms:F2} yalms)");
+        changed |= Drag("Global Cooldown (s)", ref cfg.GlobalCooldownSeconds, 0.5f, 1f, 60f, "%.1f s");
+        changed |= Drag("Per-Player Cooldown (s)", ref cfg.PerPlayerCooldownSeconds, 1f, 5f, 3600f, "%.0f s");
+        changed |= ImGui.Checkbox("Wait until player leaves range before re-triggering", ref cfg.RequireLeaveRange);
         ImGui.Spacing();
-        var proxRandomize = configuration.ProximityRandomizeDelay;
-        var proxMin = configuration.ProximityDelayMinSeconds;
-        var proxMax = configuration.ProximityDelayMaxSeconds;
-        DrawDelayControls("prox", ref proxRandomize, ref proxMin, ref proxMax, 10.0f, ref changed);
-        configuration.ProximityRandomizeDelay = proxRandomize;
-        configuration.ProximityDelayMinSeconds = proxMin;
-        configuration.ProximityDelayMaxSeconds = proxMax;
+        changed |= DrawDelayControls("prox", ref cfg.ProximityRandomizeDelay, ref cfg.ProximityDelayMinSeconds, ref cfg.ProximityDelayMaxSeconds);
     }
 
     private void DrawReplyTab(ref bool changed)
     {
-        var replyEnabled = configuration.ReplyEnabled;
-        if (ImGui.Checkbox("Enable Emote Reply", ref replyEnabled))
-        {
-            configuration.ReplyEnabled = replyEnabled;
-            changed = true;
-        }
-
+        changed |= ImGui.Checkbox("Enable Emote Reply", ref cfg.ReplyEnabled);
         ImGui.SameLine();
-        DrawStatusBadge(reactionEngine.ReplyStatusText);
+        DrawStatus(engine.ReplyStatusText);
 
-        if (!string.IsNullOrEmpty(reactionEngine.LastRepliedPlayerName) && reactionEngine.LastReplyUtc is { } lastReplyUtc)
+        ImGui.TextColored(Muted, engine.LastReplyElapsedSeconds is { } s && engine.LastRepliedPlayerName.Length > 0
+            ? $"Last replied to: {engine.LastRepliedPlayerName} with {engine.LastReplyCommand} ({s:F0}s ago)" : "Last replied to: None yet");
+
+        Section("Reply Emote Selection");
+        changed |= ImGui.Checkbox("Reply with same emote if owned", ref cfg.ReplyWithSameEmoteIfOwned);
+
+        if (cfg.ReplyWithSameEmoteIfOwned)
         {
-            var elapsed = DateTime.UtcNow - lastReplyUtc;
-            ImGui.TextColored(
-                ColorMuted,
-                $"Last replied to: {reactionEngine.LastRepliedPlayerName} with {reactionEngine.LastReplyCommand} ({elapsed.TotalSeconds:F0}s ago)");
-        }
-        else
-        {
-            ImGui.TextColored(ColorMuted, "Last replied to: None yet");
-        }
-
-        ImGui.Spacing();
-        ImGui.Separator();
-        ImGui.Spacing();
-
-        ImGui.TextUnformatted("Reply Emote Selection");
-        ImGui.Spacing();
-
-        var sameEmote = configuration.ReplyWithSameEmoteIfOwned;
-        if (ImGui.Checkbox("Reply with same emote if owned", ref sameEmote))
-        {
-            configuration.ReplyWithSameEmoteIfOwned = sameEmote;
-            changed = true;
+            var fbIdx = (int)cfg.ReplyUnownedBehavior;
+            if (Combo("When emote is not owned", ref fbIdx, Configuration.FallbackNames)) { cfg.ReplyUnownedBehavior = (ReplyFallbackBehavior)fbIdx; changed = true; }
         }
 
-        if (configuration.ReplyWithSameEmoteIfOwned)
+        if (!cfg.ReplyWithSameEmoteIfOwned || cfg.ReplyUnownedBehavior == ReplyFallbackBehavior.UseFallbackEmote)
         {
-            ImGui.SetNextItemWidth(220);
-            var currentFallbackLabel = Configuration.GetReplyFallbackDisplayName(configuration.ReplyUnownedBehavior);
-            if (ImGui.BeginCombo("When emote is not owned", currentFallbackLabel))
-            {
-                foreach (var behavior in AllFallbackBehaviors)
-                {
-                    var isSelected = behavior == configuration.ReplyUnownedBehavior;
-                    if (ImGui.Selectable(Configuration.GetReplyFallbackDisplayName(behavior), isSelected))
-                    {
-                        configuration.ReplyUnownedBehavior = behavior;
-                        changed = true;
-                    }
-
-                    if (isSelected)
-                    {
-                        ImGui.SetItemDefaultFocus();
-                    }
-                }
-
-                ImGui.EndCombo();
-            }
-        }
-
-        var showReplyEmotePicker = !configuration.ReplyWithSameEmoteIfOwned
-            || configuration.ReplyUnownedBehavior == ReplyFallbackBehavior.UseFallbackEmote;
-
-        if (showReplyEmotePicker)
-        {
-            var pickerLabel = configuration.ReplyWithSameEmoteIfOwned ? "Fallback Emote" : "Reply Emote";
-            var replyCmd = configuration.ReplyFallbackEmoteCommand;
-
-            if (DrawEmotePicker(pickerLabel, "reply_emote", ref replyCmd, ref replyEmoteSearch))
-            {
-                configuration.ReplyFallbackEmoteCommand = replyCmd;
-                changed = true;
-            }
-
-            ImGui.SetNextItemWidth(280);
-            if (ImGui.InputText("Reply Emote Command", ref replyCmd, 128))
-            {
-                configuration.ReplyFallbackEmoteCommand = replyCmd;
-                changed = true;
-            }
-
-            if (EmoteExecutor.NormalizeEmoteCommand(configuration.ReplyFallbackEmoteCommand, motionOnly: false) is null)
-            {
-                ImGui.TextColored(ColorRed, "Enter a valid slash command starting with '/' (e.g. /wave).");
-            }
-
+            var label = cfg.ReplyWithSameEmoteIfOwned ? "Fallback Emote" : "Reply Emote";
+            changed |= DrawEmoteControls(label, "Reply Emote Command", "reply", "/wave", ref cfg.ReplyFallbackEmoteCommand, ref replySearch);
             if (ImGui.Button("Test Reply Emote on Current Target"))
-            {
-                var testMotion = configuration.ReplyMotionMode == ReplyMotionMode.AlwaysMotion;
-                RunManualTest(configuration.ReplyFallbackEmoteCommand, testMotion);
-            }
+                RunTest(cfg.ReplyFallbackEmoteCommand, cfg.ReplyMotionMode == ReplyMotionMode.AlwaysMotion);
         }
 
-        ImGui.Spacing();
-        ImGui.Separator();
-        ImGui.Spacing();
-
-        ImGui.TextUnformatted("Reply Behavior & Cooldowns");
-        ImGui.Spacing();
-
-        ImGui.SetNextItemWidth(220);
-        var currentMotionModeLabel = Configuration.GetReplyMotionModeDisplayName(configuration.ReplyMotionMode);
-        if (ImGui.BeginCombo("Reply Motion Mode", currentMotionModeLabel))
-        {
-            foreach (var mode in AllReplyMotionModes)
-            {
-                var isSelected = mode == configuration.ReplyMotionMode;
-                if (ImGui.Selectable(Configuration.GetReplyMotionModeDisplayName(mode), isSelected))
-                {
-                    configuration.ReplyMotionMode = mode;
-                    changed = true;
-                }
-
-                if (isSelected)
-                {
-                    ImGui.SetItemDefaultFocus();
-                }
-            }
-
-            ImGui.EndCombo();
-        }
-
-        var replyRandomize = configuration.ReplyRandomizeDelay;
-        var replyMin = configuration.ReplyDelayMinSeconds;
-        var replyMax = configuration.ReplyDelayMaxSeconds;
-        DrawDelayControls("reply", ref replyRandomize, ref replyMin, ref replyMax, 10.0f, ref changed);
-        configuration.ReplyRandomizeDelay = replyRandomize;
-        configuration.ReplyDelayMinSeconds = replyMin;
-        configuration.ReplyDelayMaxSeconds = replyMax;
+        Section("Reply Behavior & Cooldowns");
+        var modeIdx = (int)cfg.ReplyMotionMode;
+        if (Combo("Reply Motion Mode", ref modeIdx, Configuration.MotionModeNames)) { cfg.ReplyMotionMode = (ReplyMotionMode)modeIdx; changed = true; }
+        changed |= DrawDelayControls("reply", ref cfg.ReplyRandomizeDelay, ref cfg.ReplyDelayMinSeconds, ref cfg.ReplyDelayMaxSeconds);
 
         ImGui.Spacing();
-        var maxDistanceFeet = configuration.ReplyMaxDistanceFeet;
-        ImGui.SetNextItemWidth(200);
-        if (ImGui.SliderFloat("Max Reply Range (ft)", ref maxDistanceFeet, 5.0f, 100.0f, "%.1f ft"))
-        {
-            configuration.ReplyMaxDistanceFeet = maxDistanceFeet;
-            changed = true;
-        }
-
+        changed |= Slider("Max Reply Range (ft)", ref cfg.ReplyMaxDistanceFeet, 5f, 100f, "%.1f ft");
         ImGui.SameLine();
-        ImGui.TextColored(ColorMuted, $"({maxDistanceFeet / 3.0f:F2} yalms)");
-
-        var replyGlobalCooldown = configuration.ReplyGlobalCooldownSeconds;
-        ImGui.SetNextItemWidth(200);
-        if (ImGui.DragFloat("Global Reply Cooldown (s)", ref replyGlobalCooldown, 0.5f, 1.0f, 60.0f, "%.1f s"))
-        {
-            configuration.ReplyGlobalCooldownSeconds = Math.Clamp(replyGlobalCooldown, 1.0f, 60.0f);
-            changed = true;
-        }
-
-        var replyPerPlayerCooldown = configuration.ReplyPerPlayerCooldownSeconds;
-        ImGui.SetNextItemWidth(200);
-        if (ImGui.DragFloat("Per-Player Reply Cooldown (s)", ref replyPerPlayerCooldown, 1.0f, 3.0f, 3600.0f, "%.0f s"))
-        {
-            configuration.ReplyPerPlayerCooldownSeconds = Math.Clamp(replyPerPlayerCooldown, 3.0f, 3600.0f);
-            changed = true;
-        }
-
-        var applyFilter = configuration.ReplyApplyRaceGenderFilter;
-        if (ImGui.Checkbox("Only reply to matching Target Race & Gender", ref applyFilter))
-        {
-            configuration.ReplyApplyRaceGenderFilter = applyFilter;
-            changed = true;
-        }
-
-        var ignoreMotion = configuration.ReplyIgnoreMotionOnly;
-        if (ImGui.Checkbox("Ignore incoming motion-only emotes", ref ignoreMotion))
-        {
-            configuration.ReplyIgnoreMotionOnly = ignoreMotion;
-            changed = true;
-        }
+        ImGui.TextColored(Muted, $"({cfg.ReplyMaxDistanceYalms:F2} yalms)");
+        changed |= Drag("Global Reply Cooldown (s)", ref cfg.ReplyGlobalCooldownSeconds, 0.5f, 1f, 60f, "%.1f s");
+        changed |= Drag("Per-Player Reply Cooldown (s)", ref cfg.ReplyPerPlayerCooldownSeconds, 1f, 3f, 3600f, "%.0f s");
+        changed |= ImGui.Checkbox("Only reply to matching Target Race & Gender", ref cfg.ReplyApplyRaceGenderFilter);
+        changed |= ImGui.Checkbox("Ignore incoming motion-only emotes", ref cfg.ReplyIgnoreMotionOnly);
     }
 
-    private void DrawSharedFooter(ref bool changed)
+    private bool DrawEmoteControls(string comboLabel, string inputLabel, string id, string example, ref string cmd, ref string search)
     {
-        ImGui.TextUnformatted("Shared Settings");
-        ImGui.Spacing();
-
-        var skipWhileMounted = configuration.SkipWhileMounted;
-        if (ImGui.Checkbox("Skip while mounted", ref skipWhileMounted))
-        {
-            configuration.SkipWhileMounted = skipWhileMounted;
-            changed = true;
-        }
-
-        var restoreTarget = configuration.RestorePreviousTarget;
-        if (ImGui.Checkbox("Restore previous target after emoting", ref restoreTarget))
-        {
-            configuration.RestorePreviousTarget = restoreTarget;
-            changed = true;
-        }
-
-        ImGui.Spacing();
-        if (ImGui.Button("Reset All Cooldowns"))
-        {
-            reactionEngine.ResetCooldowns();
-            testFeedback = "All cooldowns cleared.";
-            testFeedbackIsError = false;
-        }
-
-        if (!string.IsNullOrEmpty(testFeedback))
-        {
-            ImGui.SameLine();
-            ImGui.TextColored(testFeedbackIsError ? ColorRed : ColorGreen, testFeedback);
-        }
-    }
-
-    private static void DrawDelayControls(
-        string idSuffix,
-        ref bool randomize,
-        ref float minSeconds,
-        ref float maxSeconds,
-        float sliderMax,
-        ref bool changed)
-    {
-        if (ImGui.Checkbox($"Randomize delay###rand_{idSuffix}", ref randomize))
-        {
-            changed = true;
-        }
-
-        if (randomize)
-        {
-            ImGui.SetNextItemWidth(200);
-            if (ImGui.SliderFloat($"Min Delay (s)###min_{idSuffix}", ref minSeconds, 0.0f, sliderMax, "%.2f s"))
-            {
-                if (maxSeconds < minSeconds)
-                    maxSeconds = minSeconds;
-                changed = true;
-            }
-
-            ImGui.SetNextItemWidth(200);
-            if (ImGui.SliderFloat($"Max Delay (s)###max_{idSuffix}", ref maxSeconds, 0.0f, sliderMax, "%.2f s"))
-            {
-                if (minSeconds > maxSeconds)
-                    minSeconds = maxSeconds;
-                changed = true;
-            }
-        }
-        else
-        {
-            ImGui.SetNextItemWidth(200);
-            if (ImGui.SliderFloat($"Delay (s)###fixed_{idSuffix}", ref minSeconds, 0.0f, sliderMax, "%.2f s"))
-            {
-                if (maxSeconds < minSeconds)
-                    maxSeconds = minSeconds;
-                changed = true;
-            }
-        }
-    }
-
-    private void DrawStatusBadge(string status)
-    {
-        var statusColor = status switch
-        {
-            "Active" => ColorGreen,
-            "Disabled" => ColorRed,
-            "Hook Failed" => ColorRed,
-            _ when status.StartsWith("Paused", StringComparison.Ordinal) => ColorYellow,
-            _ => ColorMuted,
-        };
-        ImGui.TextColored(statusColor, $"[{status}]");
-    }
-
-    private bool DrawEmotePicker(string label, string idSuffix, ref string selectedCommand, ref string searchFilter)
-    {
-        var emotes = emoteExecutor.AvailableEmotes;
-        var currentPreview = GetEmotePreview(emotes, selectedCommand);
         var updated = false;
-
         ImGui.SetNextItemWidth(280);
-        if (ImGui.BeginCombo($"{label}###combo_{idSuffix}", currentPreview))
+        if (ImGui.BeginCombo($"{comboLabel}###combo_{id}", executor.GetPreviewLabel(cmd)))
         {
             ImGui.SetNextItemWidth(-1);
-            ImGui.InputTextWithHint($"##search_{idSuffix}", "Search emotes...", ref searchFilter, 64);
+            ImGui.InputTextWithHint($"##search_{id}", "Search emotes...", ref search, 64);
             ImGui.Separator();
 
-            var filter = searchFilter.Trim();
-            foreach (var emote in emotes)
+            var filter = search.AsSpan().Trim();
+            var emotes = executor.AvailableEmotes;
+            for (var i = 0; i < emotes.Length; i++)
             {
-                if (!string.IsNullOrEmpty(filter)
-                    && !emote.Name.Contains(filter, StringComparison.OrdinalIgnoreCase)
-                    && !emote.Command.Contains(filter, StringComparison.OrdinalIgnoreCase))
-                {
+                ref readonly var e = ref emotes[i];
+                if (filter.Length > 0
+                    && e.Name.AsSpan().IndexOf(filter, StringComparison.OrdinalIgnoreCase) < 0
+                    && e.Command.AsSpan().IndexOf(filter, StringComparison.OrdinalIgnoreCase) < 0)
                     continue;
-                }
 
-                var itemLabel = $"{emote.Name} ({emote.Command})###{idSuffix}_{emote.RowId}";
-                var isSelected = string.Equals(emote.Command, selectedCommand, StringComparison.OrdinalIgnoreCase);
-
-                if (ImGui.Selectable(itemLabel, isSelected))
-                {
-                    selectedCommand = emote.Command;
-                    updated = true;
-                }
-
-                if (isSelected)
-                {
-                    ImGui.SetItemDefaultFocus();
-                }
+                var selected = string.Equals(e.Command, cmd, StringComparison.OrdinalIgnoreCase);
+                ImGui.PushID((int)e.RowId);
+                if (ImGui.Selectable(e.Label, selected)) { cmd = e.Command; updated = true; }
+                if (selected) ImGui.SetItemDefaultFocus();
+                ImGui.PopID();
             }
-
             ImGui.EndCombo();
         }
 
+        ImGui.SetNextItemWidth(280);
+        updated |= ImGui.InputText(inputLabel, ref cmd, 128);
+        if (EmoteExecutor.NormalizeEmoteCommand(cmd, false) is null)
+            ImGui.TextColored(Red, $"Enter a valid slash command starting with '/' (e.g. {example}).");
         return updated;
     }
 
-    private void RunManualTest(string rawCommand, bool motionOnly)
+    private void RunTest(string rawCommand, bool motionOnly)
     {
-        var normalized = EmoteExecutor.NormalizeEmoteCommand(rawCommand, motionOnly);
-        if (reactionEngine.IsPlayerBlockedForManualTest(out var blockedReason))
-        {
-            testFeedback = blockedReason;
-            testFeedbackIsError = true;
-        }
-        else if (normalized is null)
-        {
-            testFeedback = "Invalid emote command.";
-            testFeedbackIsError = true;
-        }
-        else if (emoteExecutor.ExecuteEmoteCommand(rawCommand, motionOnly))
-        {
-            testFeedback = $"Executed '{normalized}'.";
-            testFeedbackIsError = false;
-        }
-        else
-        {
-            testFeedback = "Failed to execute emote command.";
-            testFeedbackIsError = true;
-        }
+        var norm = EmoteExecutor.NormalizeEmoteCommand(rawCommand, motionOnly);
+        if (engine.IsPlayerBlockedForManualTest(out var reason)) { feedback = reason; feedbackIsError = true; }
+        else if (norm is null) { feedback = "Invalid emote command."; feedbackIsError = true; }
+        else if (executor.ExecuteEmoteCommand(rawCommand, motionOnly)) { feedback = $"Executed '{norm}'."; feedbackIsError = false; }
+        else { feedback = "Failed to execute emote command."; feedbackIsError = true; }
     }
 
-    private static string GetEmotePreview(IReadOnlyList<EmoteEntry> emotes, string command)
+    private static bool DrawDelayControls(string id, ref bool randomize, ref float min, ref float max)
     {
-        foreach (var emote in emotes)
+        var changed = ImGui.Checkbox($"Randomize delay###rand_{id}", ref randomize);
+        if (randomize)
         {
-            if (string.Equals(emote.Command, command, StringComparison.OrdinalIgnoreCase))
-            {
-                return $"{emote.Name} ({emote.Command})";
-            }
+            if (Slider($"Min Delay (s)###min_{id}", ref min, 0f, 10f, "%.2f s")) { if (max < min) max = min; changed = true; }
+            if (Slider($"Max Delay (s)###max_{id}", ref max, 0f, 10f, "%.2f s")) { if (min > max) min = max; changed = true; }
         }
+        else if (Slider($"Delay (s)###fixed_{id}", ref min, 0f, 10f, "%.2f s"))
+        {
+            if (max < min) max = min;
+            changed = true;
+        }
+        return changed;
+    }
 
-        return string.IsNullOrWhiteSpace(command)
-            ? "Choose an emote..."
-            : $"Custom ({command})";
+    private static void Section(string title) { ImGui.Spacing(); ImGui.Separator(); ImGui.Spacing(); ImGui.TextUnformatted(title); ImGui.Spacing(); }
+
+    private static void DrawStatus(string status)
+    {
+        var color = status switch { "Active" => Green, "Disabled" or "Hook Failed" => Red, _ when status.StartsWith("Paused", StringComparison.Ordinal) => Yellow, _ => Muted };
+        ImGui.TextColored(color, $"[{status}]");
+    }
+
+    private static bool Slider(string label, ref float v, float min, float max, string fmt) { ImGui.SetNextItemWidth(200); return ImGui.SliderFloat(label, ref v, min, max, fmt); }
+
+    private static bool Drag(string label, ref float v, float speed, float min, float max, string fmt)
+    {
+        ImGui.SetNextItemWidth(200);
+        if (!ImGui.DragFloat(label, ref v, speed, min, max, fmt)) return false;
+        v = Math.Clamp(v, min, max);
+        return true;
+    }
+
+    private static bool Combo(string label, ref int index, string[] names)
+    {
+        var updated = false;
+        ImGui.SetNextItemWidth(220);
+        if (ImGui.BeginCombo(label, (uint)index < (uint)names.Length ? names[index] : names[0]))
+        {
+            for (var i = 0; i < names.Length; i++)
+            {
+                var sel = i == index;
+                if (ImGui.Selectable(names[i], sel)) { index = i; updated = true; }
+                if (sel) ImGui.SetItemDefaultFocus();
+            }
+            ImGui.EndCombo();
+        }
+        return updated;
     }
 }

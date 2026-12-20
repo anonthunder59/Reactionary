@@ -7,7 +7,7 @@ using Lumina.Excel.Sheets;
 
 namespace Reactionary.Services;
 
-public readonly record struct EmoteEntry(uint RowId, string Name, string Command);
+public readonly record struct EmoteEntry(uint RowId, string Name, string Command, string Label);
 
 public sealed class EmoteExecutor
 {
@@ -15,102 +15,77 @@ public sealed class EmoteExecutor
 
     private readonly IUnlockState unlockState;
     private readonly IPluginLog log;
-    private readonly List<EmoteEntry> availableEmotes = [];
-    private readonly Dictionary<uint, EmoteEntry> emotesById = [];
-    private readonly Dictionary<uint, EmoteEntry> emotesByLogMessageTargeted = [];
-    private readonly Dictionary<string, EmoteEntry> emotesByName = new(StringComparer.OrdinalIgnoreCase);
-    private ExcelSheet<Emote>? emoteSheet;
+    private readonly ExcelSheet<Emote>? emoteSheet;
+    private readonly EmoteEntry[] playableRows;
+    private readonly int[] idToPlayable;
+    private readonly Dictionary<uint, int> logMsgToPlayable = [];
+    private readonly Dictionary<string, int> nameToPlayable = new(StringComparer.OrdinalIgnoreCase);
+    private readonly Dictionary<string, string> cmdToLabel = new(StringComparer.OrdinalIgnoreCase);
 
-    public IReadOnlyList<EmoteEntry> AvailableEmotes => availableEmotes;
+    public EmoteEntry[] AvailableEmotes { get; }
 
     public EmoteExecutor(IDataManager dataManager, IUnlockState unlockState, IPluginLog log)
     {
         this.unlockState = unlockState;
         this.log = log;
-        LoadEmoteCatalog(dataManager);
-    }
 
-    private void LoadEmoteCatalog(IDataManager dataManager)
-    {
+        var playable = new List<EmoteEntry>(256);
+        var unique = new List<EmoteEntry>(256);
+        uint maxId = 0;
+
         try
         {
-            var sheet = dataManager.GetExcelSheet<Emote>();
-            emoteSheet = sheet;
-            var seenCommands = new HashSet<string>(StringComparer.OrdinalIgnoreCase);
-
-            foreach (var row in sheet)
+            emoteSheet = dataManager.GetExcelSheet<Emote>();
+            foreach (var row in emoteSheet)
             {
-                if (row.RowId == 0)
-                    continue;
-
+                if (row.RowId == 0 || !row.TextCommand.IsValid) continue;
                 var name = row.Name.ExtractText().Trim();
-                if (string.IsNullOrEmpty(name))
-                    continue;
+                var cmd = row.TextCommand.Value.Command.ExtractText().Trim();
+                if (name.Length == 0 || cmd.Length <= 1 || cmd[0] != '/') continue;
 
-                var textCommand = row.TextCommand;
-                if (!textCommand.IsValid)
-                    continue;
-
-                var command = textCommand.Value.Command.ExtractText().Trim();
-                if (string.IsNullOrEmpty(command) || !command.StartsWith('/'))
-                    continue;
-
-                var entry = new EmoteEntry(row.RowId, name, command);
-                emotesById.TryAdd(row.RowId, entry);
-
-                var logMsgTargetedId = row.LogMessageTargeted.RowId;
-                if (logMsgTargetedId != 0)
-                {
-                    emotesByLogMessageTargeted.TryAdd(logMsgTargetedId, entry);
-                }
-
-                emotesByName.TryAdd(name, entry);
-
-                if (seenCommands.Add(command))
-                {
-                    availableEmotes.Add(entry);
-                }
+                var idx = playable.Count;
+                var entry = new EmoteEntry(row.RowId, name, cmd, $"{name} ({cmd})");
+                playable.Add(entry);
+                if (row.RowId > maxId) maxId = row.RowId;
+                if (row.LogMessageTargeted.RowId != 0) logMsgToPlayable.TryAdd(row.LogMessageTargeted.RowId, idx);
+                nameToPlayable.TryAdd(name, idx);
+                if (cmdToLabel.TryAdd(cmd, entry.Label)) unique.Add(entry);
             }
+            unique.Sort(static (a, b) => string.Compare(a.Name, b.Name, StringComparison.OrdinalIgnoreCase));
+        }
+        catch (Exception ex) { log.Error(ex, "Failed to load emote catalog."); }
 
-            availableEmotes.Sort((a, b) => string.Compare(a.Name, b.Name, StringComparison.OrdinalIgnoreCase));
-            log.Debug($"Loaded {availableEmotes.Count} emotes ({emotesById.Count} playable rows) from game data.");
-        }
-        catch (Exception ex)
-        {
-            log.Error(ex, "Failed to load emote catalog from game data.");
-        }
+        playableRows = [.. playable];
+        AvailableEmotes = [.. unique];
+        idToPlayable = new int[maxId + 1];
+        Array.Fill(idToPlayable, -1);
+        for (var i = 0; i < playableRows.Length; i++) idToPlayable[playableRows[i].RowId] = i;
     }
+
+    public string GetPreviewLabel(string command)
+        => string.IsNullOrWhiteSpace(command) ? "Choose an emote..."
+            : cmdToLabel.TryGetValue(command, out var label) ? label : $"Custom ({command})";
 
     public bool TryResolvePlayableEmote(uint rawEmoteId, out EmoteEntry entry, out Emote emoteRow)
     {
-        entry = default;
-        emoteRow = default;
-
-        if (emoteSheet is null || rawEmoteId == 0)
-            return false;
-
-        if (emotesById.TryGetValue(rawEmoteId, out entry) && emoteSheet.TryGetRow(entry.RowId, out emoteRow))
-            return true;
-
-        if (emoteSheet.TryGetRow(rawEmoteId, out var rawRow))
+        if (emoteSheet is not null && rawEmoteId != 0)
         {
-            var logMsgTargetedId = rawRow.LogMessageTargeted.RowId;
-            if (logMsgTargetedId != 0
-                && emotesByLogMessageTargeted.TryGetValue(logMsgTargetedId, out entry)
-                && emoteSheet.TryGetRow(entry.RowId, out emoteRow))
+            var idx = rawEmoteId < (uint)idToPlayable.Length ? idToPlayable[rawEmoteId] : -1;
+            if (idx < 0 && emoteSheet.TryGetRow(rawEmoteId, out var raw))
             {
-                return true;
+                var logId = raw.LogMessageTargeted.RowId;
+                if (logId == 0 || !logMsgToPlayable.TryGetValue(logId, out idx))
+                {
+                    var name = raw.Name.ExtractText().Trim();
+                    if (name.Length == 0 || !nameToPlayable.TryGetValue(name, out idx)) idx = -1;
+                }
             }
-
-            var rawName = rawRow.Name.ExtractText().Trim();
-            if (!string.IsNullOrEmpty(rawName)
-                && emotesByName.TryGetValue(rawName, out entry)
-                && emoteSheet.TryGetRow(entry.RowId, out emoteRow))
+            if (idx >= 0 && emoteSheet.TryGetRow(playableRows[idx].RowId, out emoteRow))
             {
+                entry = playableRows[idx];
                 return true;
             }
         }
-
         entry = default;
         emoteRow = default;
         return false;
@@ -118,86 +93,36 @@ public sealed class EmoteExecutor
 
     public bool IsEmoteOwned(Emote emoteRow)
     {
-        try
-        {
-            return unlockState.IsEmoteUnlocked(emoteRow);
-        }
-        catch (Exception ex)
-        {
-            log.Error(ex, $"Failed to check unlock state for emote row {emoteRow.RowId}.");
-            return false;
-        }
+        try { return unlockState.IsEmoteUnlocked(emoteRow); }
+        catch (Exception ex) { log.Error(ex, $"Unlock check failed for emote {emoteRow.RowId}."); return false; }
     }
 
     public static string? NormalizeEmoteCommand(string rawCommand, bool motionOnly)
     {
-        if (string.IsNullOrWhiteSpace(rawCommand))
-            return null;
+        if (string.IsNullOrWhiteSpace(rawCommand)) return null;
+        var span = rawCommand.AsSpan().Trim();
+        var cmd = span.IndexOfAny('\r', '\n', '\0') >= 0
+            ? string.Concat(span.ToString().Split(['\r', '\n', '\0'], StringSplitOptions.RemoveEmptyEntries)).Trim()
+            : (span.Length == rawCommand.Length ? rawCommand : span.ToString());
 
-        var cleaned = rawCommand
-            .Replace("\r", string.Empty, StringComparison.Ordinal)
-            .Replace("\n", string.Empty, StringComparison.Ordinal)
-            .Replace("\0", string.Empty, StringComparison.Ordinal)
-            .Trim();
-
-        if (cleaned.Length <= 1 || !cleaned.StartsWith('/'))
-            return null;
-
-        if (motionOnly && !cleaned.EndsWith(" motion", StringComparison.OrdinalIgnoreCase))
-        {
-            cleaned += " motion";
-        }
-
-        if (Encoding.UTF8.GetByteCount(cleaned) > MaxCommandBytes)
-            return null;
-
-        return cleaned;
+        if (cmd.Length <= 1 || cmd[0] != '/') return null;
+        if (motionOnly && !cmd.EndsWith(" motion", StringComparison.OrdinalIgnoreCase)) cmd += " motion";
+        return Encoding.UTF8.GetByteCount(cmd) <= MaxCommandBytes ? cmd : null;
     }
 
     public unsafe bool ExecuteEmoteCommand(string rawCommand, bool motionOnly)
     {
         var command = NormalizeEmoteCommand(rawCommand, motionOnly);
-        if (command is null)
-        {
-            log.Warning($"Ignoring invalid emote command: '{rawCommand}'");
-            return false;
-        }
-
+        if (command is null) return false;
         try
         {
-            var uiModule = UIModule.Instance();
-            if (uiModule is null)
-            {
-                log.Warning("UIModule.Instance() returned null; cannot execute emote.");
-                return false;
-            }
-
-            Utf8String* utf8String = null;
-            try
-            {
-                utf8String = Utf8String.FromString(command);
-                if (utf8String is null)
-                {
-                    log.Warning("Utf8String.FromString returned null.");
-                    return false;
-                }
-
-                utf8String->SanitizeString((AllowedEntities)0x27F);
-                uiModule->ProcessChatBoxEntry(utf8String);
-                return true;
-            }
-            finally
-            {
-                if (utf8String is not null)
-                {
-                    utf8String->Dtor(true);
-                }
-            }
+            var ui = UIModule.Instance();
+            if (ui is null) return false;
+            var utf8 = Utf8String.FromString(command);
+            if (utf8 is null) return false;
+            try { utf8->SanitizeString((AllowedEntities)0x27F); ui->ProcessChatBoxEntry(utf8); return true; }
+            finally { utf8->Dtor(true); }
         }
-        catch (Exception ex)
-        {
-            log.Error(ex, $"Failed to execute emote command '{command}'.");
-            return false;
-        }
+        catch (Exception ex) { log.Error(ex, $"Failed to execute '{command}'."); return false; }
     }
 }
