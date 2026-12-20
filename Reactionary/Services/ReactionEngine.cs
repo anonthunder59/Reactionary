@@ -50,8 +50,20 @@ public sealed class ReactionEngine : IDisposable
         public bool StillInRange { get; set; }
     }
 
+    private readonly record struct PendingTargetRestore(
+        DateTime RestoreAtUtc,
+        uint ReactedTargetEntityId,
+        uint PreviousTargetEntityId);
+
+    private readonly record struct PendingReply(
+        uint SenderEntityId,
+        uint EmoteId,
+        bool WasMotionOnly,
+        DateTime ExecuteAtUtc);
+
     private readonly Configuration configuration;
     private readonly EmoteExecutor emoteExecutor;
+    private readonly EmoteListener emoteListener;
     private readonly IFramework framework;
     private readonly IObjectTable objectTable;
     private readonly ITargetManager targetManager;
@@ -60,24 +72,29 @@ public sealed class ReactionEngine : IDisposable
     private readonly IPluginLog log;
 
     private readonly Dictionary<uint, PlayerTrackingState> trackedPlayers = [];
+    private readonly Dictionary<uint, DateTime> replyPlayerCooldowns = [];
+    private readonly List<PendingReply> pendingReplies = [];
+
     private DateTime lastScanUtc = DateTime.MinValue;
     private DateTime lastGlobalReactionUtc = DateTime.MinValue;
+    private DateTime lastReplyGlobalUtc = DateTime.MinValue;
 
     private PendingTargetRestore? pendingRestore;
-
-    private readonly record struct PendingTargetRestore(
-        DateTime RestoreAtUtc,
-        uint ReactedTargetEntityId,
-        uint PreviousTargetEntityId);
 
     public string StatusText { get; private set; } = "Initializing";
     public string LastReactedPlayerName { get; private set; } = string.Empty;
     public DateTime? LastReactionUtc { get; private set; }
     public int MatchingPlayersInRangeCount { get; private set; }
 
+    public string ReplyStatusText { get; private set; } = "Initializing";
+    public string LastRepliedPlayerName { get; private set; } = string.Empty;
+    public string LastReplyCommand { get; private set; } = string.Empty;
+    public DateTime? LastReplyUtc { get; private set; }
+
     public ReactionEngine(
         Configuration configuration,
         EmoteExecutor emoteExecutor,
+        EmoteListener emoteListener,
         IFramework framework,
         IObjectTable objectTable,
         ITargetManager targetManager,
@@ -87,6 +104,7 @@ public sealed class ReactionEngine : IDisposable
     {
         this.configuration = configuration;
         this.emoteExecutor = emoteExecutor;
+        this.emoteListener = emoteListener;
         this.framework = framework;
         this.objectTable = objectTable;
         this.targetManager = targetManager;
@@ -101,7 +119,10 @@ public sealed class ReactionEngine : IDisposable
     public void ResetCooldowns()
     {
         trackedPlayers.Clear();
+        replyPlayerCooldowns.Clear();
+        pendingReplies.Clear();
         lastGlobalReactionUtc = DateTime.MinValue;
+        lastReplyGlobalUtc = DateTime.MinValue;
         pendingRestore = null;
         log.Debug("Cleared all Reactionary cooldowns.");
     }
@@ -134,6 +155,8 @@ public sealed class ReactionEngine : IDisposable
     private void OnTerritoryChanged(uint territoryId)
     {
         trackedPlayers.Clear();
+        replyPlayerCooldowns.Clear();
+        pendingReplies.Clear();
         pendingRestore = null;
         MatchingPlayersInRangeCount = 0;
     }
@@ -143,21 +166,187 @@ public sealed class ReactionEngine : IDisposable
         var now = DateTime.UtcNow;
 
         ProcessPendingTargetRestore(now);
+        DrainIncomingEmotes();
+        ProcessPendingReplies(now);
 
         if (now - lastScanUtc < ScanInterval)
             return;
 
         lastScanUtc = now;
 
-        if (!CanReactNow(out var localPlayer, out var status))
+        var playerAvailable = IsPlayerAvailableToEmote(out var localPlayer, out var availabilityStatus);
+
+        UpdateReplyStatus(playerAvailable, availabilityStatus);
+
+        if (!configuration.Enabled)
         {
-            StatusText = status;
+            StatusText = "Disabled";
+            MatchingPlayersInRangeCount = 0;
+            return;
+        }
+
+        if (!playerAvailable)
+        {
+            StatusText = availabilityStatus;
             MatchingPlayersInRangeCount = 0;
             return;
         }
 
         StatusText = "Active";
         ScanAndReact(localPlayer!, now);
+    }
+
+    private void UpdateReplyStatus(bool playerAvailable, string availabilityStatus)
+    {
+        if (!emoteListener.IsHookActive)
+        {
+            ReplyStatusText = "Hook Failed";
+            return;
+        }
+
+        if (!configuration.ReplyEnabled)
+        {
+            ReplyStatusText = "Disabled";
+            return;
+        }
+
+        ReplyStatusText = playerAvailable ? "Active" : availabilityStatus;
+    }
+
+    private void DrainIncomingEmotes()
+    {
+        while (emoteListener.TryDequeue(out var incoming))
+        {
+            if (!configuration.ReplyEnabled)
+                continue;
+
+            if (configuration.ReplyIgnoreMotionOnly && incoming.WasMotionOnly)
+                continue;
+
+            var delay = TimeSpan.FromSeconds(Math.Clamp(configuration.ReplyDelaySeconds, 0f, 10f));
+            var pending = new PendingReply(
+                incoming.SenderEntityId,
+                incoming.EmoteId,
+                incoming.WasMotionOnly,
+                incoming.ReceivedUtc + delay);
+
+            var existingIndex = pendingReplies.FindIndex(p => p.SenderEntityId == incoming.SenderEntityId);
+            if (existingIndex >= 0)
+            {
+                pendingReplies[existingIndex] = pending;
+            }
+            else
+            {
+                pendingReplies.Add(pending);
+            }
+        }
+    }
+
+    private void ProcessPendingReplies(DateTime now)
+    {
+        if (pendingReplies.Count == 0)
+            return;
+
+        for (var i = pendingReplies.Count - 1; i >= 0; i--)
+        {
+            var pending = pendingReplies[i];
+            if (now < pending.ExecuteAtUtc)
+                continue;
+
+            pendingReplies.RemoveAt(i);
+
+            if (!configuration.ReplyEnabled)
+                continue;
+
+            if (!IsPlayerAvailableToEmote(out var localPlayer, out _))
+                continue;
+
+            var globalCooldown = TimeSpan.FromSeconds(MathF.Max(0f, configuration.ReplyGlobalCooldownSeconds));
+            if ((now - lastReplyGlobalUtc) < globalCooldown)
+                continue;
+
+            var perPlayerCooldown = TimeSpan.FromSeconds(MathF.Max(0f, configuration.ReplyPerPlayerCooldownSeconds));
+            if (replyPlayerCooldowns.TryGetValue(pending.SenderEntityId, out var lastPlayerReplyUtc)
+                && (now - lastPlayerReplyUtc) < perPlayerCooldown)
+            {
+                continue;
+            }
+
+            if (objectTable.SearchByEntityId(pending.SenderEntityId) is not IPlayerCharacter sender)
+                continue;
+
+            if (sender.EntityId == localPlayer!.EntityId || !sender.IsTargetable || sender.CurrentHp == 0)
+                continue;
+
+            var maxDistanceYalms = MathF.Max(1.0f, configuration.ReplyMaxDistanceYalms);
+            var distance = Vector3.Distance(localPlayer.Position, sender.Position);
+            if (distance > maxDistanceYalms)
+                continue;
+
+            if (configuration.ReplyApplyRaceGenderFilter && !MatchesFilter(sender))
+                continue;
+
+            var replyCommand = ResolveReplyCommand(pending.EmoteId, out var usedSameEmote);
+            if (replyCommand is null)
+                continue;
+
+            var motionOnly = configuration.ReplyMotionMode switch
+            {
+                ReplyMotionMode.MatchSender => pending.WasMotionOnly,
+                ReplyMotionMode.AlwaysMotion => true,
+                ReplyMotionMode.NeverMotion => false,
+                _ => pending.WasMotionOnly,
+            };
+
+            var previousTargetEntityId = targetManager.Target?.EntityId ?? 0;
+            var senderEntityId = sender.EntityId;
+            var senderName = sender.Name.TextValue;
+
+            targetManager.Target = sender;
+
+            if (emoteExecutor.ExecuteEmoteCommand(replyCommand, motionOnly))
+            {
+                lastReplyGlobalUtc = now;
+                replyPlayerCooldowns[senderEntityId] = now;
+                LastRepliedPlayerName = senderName;
+                LastReplyCommand = EmoteExecutor.NormalizeEmoteCommand(replyCommand, motionOnly) ?? replyCommand;
+                LastReplyUtc = now;
+
+                if (configuration.RestorePreviousTarget && previousTargetEntityId != senderEntityId)
+                {
+                    pendingRestore = new PendingTargetRestore(
+                        now + RestoreTargetDelay,
+                        senderEntityId,
+                        previousTargetEntityId);
+                }
+
+                log.Debug($"Replied to {senderName} (emoteId={pending.EmoteId}, same={usedSameEmote}) with '{LastReplyCommand}'.");
+                // Fire at most one reply per framework tick.
+                return;
+            }
+        }
+    }
+
+    private string? ResolveReplyCommand(uint rawEmoteId, out bool usedSameEmote)
+    {
+        usedSameEmote = false;
+
+        if (configuration.ReplyWithSameEmoteIfOwned)
+        {
+            if (emoteExecutor.TryResolvePlayableEmote(rawEmoteId, out var entry, out var emoteRow)
+                && emoteExecutor.IsEmoteOwned(emoteRow))
+            {
+                usedSameEmote = true;
+                return entry.Command;
+            }
+
+            if (configuration.ReplyUnownedBehavior == ReplyFallbackBehavior.DoNotReply)
+                return null;
+        }
+
+        return EmoteExecutor.NormalizeEmoteCommand(configuration.ReplyFallbackEmoteCommand, motionOnly: false) is null
+            ? null
+            : configuration.ReplyFallbackEmoteCommand;
     }
 
     private void ProcessPendingTargetRestore(DateTime now)
@@ -183,16 +372,8 @@ public sealed class ReactionEngine : IDisposable
         targetManager.Target = previousObj;
     }
 
-    private bool CanReactNow(out IPlayerCharacter? localPlayer, out string status)
+    private bool IsPlayerAvailableToEmote(out IPlayerCharacter? localPlayer, out string status)
     {
-        localPlayer = null;
-
-        if (!configuration.Enabled)
-        {
-            status = "Disabled";
-            return false;
-        }
-
         localPlayer = objectTable.LocalPlayer;
         if (localPlayer is null)
         {
@@ -386,6 +567,8 @@ public sealed class ReactionEngine : IDisposable
         framework.Update -= OnFrameworkUpdate;
         clientState.TerritoryChanged -= OnTerritoryChanged;
         trackedPlayers.Clear();
+        replyPlayerCooldowns.Clear();
+        pendingReplies.Clear();
         pendingRestore = null;
     }
 }

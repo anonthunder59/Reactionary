@@ -2,6 +2,7 @@ using System.Text;
 using Dalamud.Plugin.Services;
 using FFXIVClientStructs.FFXIV.Client.System.String;
 using FFXIVClientStructs.FFXIV.Client.UI;
+using Lumina.Excel;
 using Lumina.Excel.Sheets;
 
 namespace Reactionary.Services;
@@ -12,13 +13,19 @@ public sealed class EmoteExecutor
 {
     private const int MaxCommandBytes = 200;
 
+    private readonly IUnlockState unlockState;
     private readonly IPluginLog log;
     private readonly List<EmoteEntry> availableEmotes = [];
+    private readonly Dictionary<uint, EmoteEntry> emotesById = [];
+    private readonly Dictionary<uint, EmoteEntry> emotesByLogMessageTargeted = [];
+    private readonly Dictionary<string, EmoteEntry> emotesByName = new(StringComparer.OrdinalIgnoreCase);
+    private ExcelSheet<Emote>? emoteSheet;
 
     public IReadOnlyList<EmoteEntry> AvailableEmotes => availableEmotes;
 
-    public EmoteExecutor(IDataManager dataManager, IPluginLog log)
+    public EmoteExecutor(IDataManager dataManager, IUnlockState unlockState, IPluginLog log)
     {
+        this.unlockState = unlockState;
         this.log = log;
         LoadEmoteCatalog(dataManager);
     }
@@ -28,6 +35,7 @@ public sealed class EmoteExecutor
         try
         {
             var sheet = dataManager.GetExcelSheet<Emote>();
+            emoteSheet = sheet;
             var seenCommands = new HashSet<string>(StringComparer.OrdinalIgnoreCase);
 
             foreach (var row in sheet)
@@ -47,18 +55,77 @@ public sealed class EmoteExecutor
                 if (string.IsNullOrEmpty(command) || !command.StartsWith('/'))
                     continue;
 
+                var entry = new EmoteEntry(row.RowId, name, command);
+                emotesById.TryAdd(row.RowId, entry);
+
+                var logMsgTargetedId = row.LogMessageTargeted.RowId;
+                if (logMsgTargetedId != 0)
+                {
+                    emotesByLogMessageTargeted.TryAdd(logMsgTargetedId, entry);
+                }
+
+                emotesByName.TryAdd(name, entry);
+
                 if (seenCommands.Add(command))
                 {
-                    availableEmotes.Add(new EmoteEntry(row.RowId, name, command));
+                    availableEmotes.Add(entry);
                 }
             }
 
             availableEmotes.Sort((a, b) => string.Compare(a.Name, b.Name, StringComparison.OrdinalIgnoreCase));
-            log.Debug($"Loaded {availableEmotes.Count} emotes from game data.");
+            log.Debug($"Loaded {availableEmotes.Count} emotes ({emotesById.Count} playable rows) from game data.");
         }
         catch (Exception ex)
         {
             log.Error(ex, "Failed to load emote catalog from game data.");
+        }
+    }
+
+    public bool TryResolvePlayableEmote(uint rawEmoteId, out EmoteEntry entry, out Emote emoteRow)
+    {
+        entry = default;
+        emoteRow = default;
+
+        if (emoteSheet is null || rawEmoteId == 0)
+            return false;
+
+        if (emotesById.TryGetValue(rawEmoteId, out entry) && emoteSheet.TryGetRow(entry.RowId, out emoteRow))
+            return true;
+
+        if (emoteSheet.TryGetRow(rawEmoteId, out var rawRow))
+        {
+            var logMsgTargetedId = rawRow.LogMessageTargeted.RowId;
+            if (logMsgTargetedId != 0
+                && emotesByLogMessageTargeted.TryGetValue(logMsgTargetedId, out entry)
+                && emoteSheet.TryGetRow(entry.RowId, out emoteRow))
+            {
+                return true;
+            }
+
+            var rawName = rawRow.Name.ExtractText().Trim();
+            if (!string.IsNullOrEmpty(rawName)
+                && emotesByName.TryGetValue(rawName, out entry)
+                && emoteSheet.TryGetRow(entry.RowId, out emoteRow))
+            {
+                return true;
+            }
+        }
+
+        entry = default;
+        emoteRow = default;
+        return false;
+    }
+
+    public bool IsEmoteOwned(Emote emoteRow)
+    {
+        try
+        {
+            return unlockState.IsEmoteUnlocked(emoteRow);
+        }
+        catch (Exception ex)
+        {
+            log.Error(ex, $"Failed to check unlock state for emote row {emoteRow.RowId}.");
+            return false;
         }
     }
 

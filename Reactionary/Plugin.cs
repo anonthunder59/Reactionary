@@ -19,6 +19,7 @@ public sealed class Plugin : IDalamudPlugin
 
     private readonly Configuration configuration;
     private readonly EmoteExecutor emoteExecutor;
+    private readonly EmoteListener emoteListener;
     private readonly ReactionEngine reactionEngine;
     private readonly ConfigWindow configWindow;
     private readonly WindowSystem windowSystem = new("Reactionary");
@@ -32,6 +33,8 @@ public sealed class Plugin : IDalamudPlugin
         ICondition condition,
         IClientState clientState,
         IDataManager dataManager,
+        IUnlockState unlockState,
+        IGameInteropProvider gameInteropProvider,
         IChatGui chatGui,
         IPluginLog pluginLog)
     {
@@ -42,10 +45,12 @@ public sealed class Plugin : IDalamudPlugin
         configuration = this.pluginInterface.GetPluginConfig() as Configuration ?? new Configuration();
         configuration.Initialize(this.pluginInterface);
 
-        emoteExecutor = new EmoteExecutor(dataManager, pluginLog);
+        emoteExecutor = new EmoteExecutor(dataManager, unlockState, pluginLog);
+        emoteListener = new EmoteListener(gameInteropProvider, objectTable, pluginLog);
         reactionEngine = new ReactionEngine(
             configuration,
             emoteExecutor,
+            emoteListener,
             framework,
             objectTable,
             targetManager,
@@ -58,7 +63,7 @@ public sealed class Plugin : IDalamudPlugin
 
         var commandInfo = new CommandInfo(OnCommand)
         {
-            HelpMessage = "Open Reactionary settings. Subcommands: on, off, toggle, reset.",
+            HelpMessage = "Open Reactionary settings. Subcommands: on, off, toggle, reset, reply on|off|toggle.",
         };
 
         this.commandManager.AddHandler(PrimaryCommand, commandInfo);
@@ -87,29 +92,49 @@ public sealed class Plugin : IDalamudPlugin
             case "enable":
                 configuration.Enabled = true;
                 configuration.Save();
-                chatGui.Print("[Reactionary] Auto-emote enabled.");
+                chatGui.Print("[Reactionary] Proximity auto-emote enabled.");
                 break;
 
             case "off":
             case "disable":
                 configuration.Enabled = false;
                 configuration.Save();
-                chatGui.Print("[Reactionary] Auto-emote disabled.");
+                chatGui.Print("[Reactionary] Proximity auto-emote disabled.");
                 break;
 
             case "toggle":
                 configuration.Enabled = !configuration.Enabled;
                 configuration.Save();
-                chatGui.Print($"[Reactionary] Auto-emote {(configuration.Enabled ? "enabled" : "disabled")}.");
+                chatGui.Print($"[Reactionary] Proximity auto-emote {(configuration.Enabled ? "enabled" : "disabled")}.");
+                break;
+
+            case "reply on":
+            case "reply enable":
+                configuration.ReplyEnabled = true;
+                configuration.Save();
+                chatGui.Print("[Reactionary] Emote reply enabled.");
+                break;
+
+            case "reply off":
+            case "reply disable":
+                configuration.ReplyEnabled = false;
+                configuration.Save();
+                chatGui.Print("[Reactionary] Emote reply disabled.");
+                break;
+
+            case "reply toggle":
+                configuration.ReplyEnabled = !configuration.ReplyEnabled;
+                configuration.Save();
+                chatGui.Print($"[Reactionary] Emote reply {(configuration.ReplyEnabled ? "enabled" : "disabled")}.");
                 break;
 
             case "reset":
                 reactionEngine.ResetCooldowns();
-                chatGui.Print("[Reactionary] Cooldowns cleared.");
+                chatGui.Print("[Reactionary] All cooldowns cleared.");
                 break;
 
             default:
-                chatGui.Print($"[Reactionary] Unknown subcommand '{args.Trim()}'. Use: on, off, toggle, reset, or no argument to open settings.");
+                chatGui.Print($"[Reactionary] Unknown subcommand '{args.Trim()}'. Use: on, off, toggle, reset, reply on|off|toggle, or no argument to open settings.");
                 break;
         }
     }
@@ -126,5 +151,6 @@ public sealed class Plugin : IDalamudPlugin
         windowSystem.RemoveAllWindows();
         configWindow.Dispose();
         reactionEngine.Dispose();
+        emoteListener.Dispose();
     }
 }

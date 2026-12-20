@@ -24,6 +24,19 @@ public enum TargetGender : int
     Female = 1,
 }
 
+public enum ReplyFallbackBehavior
+{
+    UseFallbackEmote = 0,
+    DoNotReply = 1,
+}
+
+public enum ReplyMotionMode
+{
+    MatchSender = 0,
+    AlwaysMotion = 1,
+    NeverMotion = 2,
+}
+
 [Serializable]
 public class Configuration : IPluginConfiguration
 {
@@ -53,6 +66,31 @@ public class Configuration : IPluginConfiguration
     public bool SkipWhileMounted { get; set; } = true;
 
     public bool RestorePreviousTarget { get; set; } = false;
+
+    public bool ReplyEnabled { get; set; } = true;
+
+    public bool ReplyWithSameEmoteIfOwned { get; set; } = true;
+
+    public ReplyFallbackBehavior ReplyUnownedBehavior { get; set; } = ReplyFallbackBehavior.UseFallbackEmote;
+
+    public string ReplyFallbackEmoteCommand { get; set; } = "/wave";
+
+    public ReplyMotionMode ReplyMotionMode { get; set; } = ReplyMotionMode.MatchSender;
+
+    public float ReplyDelaySeconds { get; set; } = 1.0f;
+
+    public float ReplyMaxDistanceFeet { get; set; } = 30.0f;
+
+    [JsonIgnore]
+    public float ReplyMaxDistanceYalms => ReplyMaxDistanceFeet / 3.0f;
+
+    public float ReplyGlobalCooldownSeconds { get; set; } = 3.0f;
+
+    public float ReplyPerPlayerCooldownSeconds { get; set; } = 30.0f;
+
+    public bool ReplyApplyRaceGenderFilter { get; set; } = false;
+
+    public bool ReplyIgnoreMotionOnly { get; set; } = false;
 
     [JsonIgnore]
     private IDalamudPluginInterface? pluginInterface;
@@ -87,5 +125,20 @@ public class Configuration : IPluginConfiguration
         TargetGender.Male => "Male",
         TargetGender.Female => "Female",
         _ => gender.ToString(),
+    };
+
+    public static string GetReplyFallbackDisplayName(ReplyFallbackBehavior behavior) => behavior switch
+    {
+        ReplyFallbackBehavior.UseFallbackEmote => "Use Fallback Emote",
+        ReplyFallbackBehavior.DoNotReply => "Do Not Reply",
+        _ => behavior.ToString(),
+    };
+
+    public static string GetReplyMotionModeDisplayName(ReplyMotionMode mode) => mode switch
+    {
+        ReplyMotionMode.MatchSender => "Match Sender",
+        ReplyMotionMode.AlwaysMotion => "Always Motion",
+        ReplyMotionMode.NeverMotion => "Never Motion",
+        _ => mode.ToString(),
     };
 }

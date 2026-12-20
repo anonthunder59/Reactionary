@@ -9,6 +9,8 @@ public sealed class ConfigWindow : Window, IDisposable
 {
     private static readonly TargetRace[] AllRaces = Enum.GetValues<TargetRace>();
     private static readonly TargetGender[] AllGenders = Enum.GetValues<TargetGender>();
+    private static readonly ReplyFallbackBehavior[] AllFallbackBehaviors = Enum.GetValues<ReplyFallbackBehavior>();
+    private static readonly ReplyMotionMode[] AllReplyMotionModes = Enum.GetValues<ReplyMotionMode>();
 
     private static readonly Vector4 ColorGreen = new(0.35f, 0.85f, 0.45f, 1.0f);
     private static readonly Vector4 ColorYellow = new(0.95f, 0.80f, 0.30f, 1.0f);
@@ -19,7 +21,8 @@ public sealed class ConfigWindow : Window, IDisposable
     private readonly EmoteExecutor emoteExecutor;
     private readonly ReactionEngine reactionEngine;
 
-    private string emoteSearchFilter = string.Empty;
+    private string proximityEmoteSearch = string.Empty;
+    private string replyEmoteSearch = string.Empty;
     private string testFeedback = string.Empty;
     private bool testFeedbackIsError;
 
@@ -33,11 +36,11 @@ public sealed class ConfigWindow : Window, IDisposable
         this.emoteExecutor = emoteExecutor;
         this.reactionEngine = reactionEngine;
 
-        Size = new Vector2(460, 520);
+        Size = new Vector2(490, 560);
         SizeCondition = ImGuiCond.FirstUseEver;
         SizeConstraints = new WindowSizeConstraints
         {
-            MinimumSize = new Vector2(380, 420),
+            MinimumSize = new Vector2(400, 440),
             MaximumSize = new Vector2(float.MaxValue, float.MaxValue),
         };
     }
@@ -50,22 +53,29 @@ public sealed class ConfigWindow : Window, IDisposable
     {
         var changed = false;
 
-        DrawStatusSection(ref changed);
+        if (ImGui.BeginTabBar("ReactionaryTabs"))
+        {
+            if (ImGui.BeginTabItem("Proximity Auto-Emote"))
+            {
+                ImGui.Spacing();
+                DrawProximityTab(ref changed);
+                ImGui.EndTabItem();
+            }
+
+            if (ImGui.BeginTabItem("Emote Reply"))
+            {
+                ImGui.Spacing();
+                DrawReplyTab(ref changed);
+                ImGui.EndTabItem();
+            }
+
+            ImGui.EndTabBar();
+        }
+
         ImGui.Spacing();
         ImGui.Separator();
         ImGui.Spacing();
-
-        DrawTargetFilterSection(ref changed);
-        ImGui.Spacing();
-        ImGui.Separator();
-        ImGui.Spacing();
-
-        DrawEmoteSection(ref changed);
-        ImGui.Spacing();
-        ImGui.Separator();
-        ImGui.Spacing();
-
-        DrawRangeAndBehaviorSection(ref changed);
+        DrawSharedFooter(ref changed);
 
         if (changed)
         {
@@ -73,7 +83,7 @@ public sealed class ConfigWindow : Window, IDisposable
         }
     }
 
-    private void DrawStatusSection(ref bool changed)
+    private void DrawProximityTab(ref bool changed)
     {
         var enabled = configuration.Enabled;
         if (ImGui.Checkbox("Enable Auto-Emote", ref enabled))
@@ -83,15 +93,7 @@ public sealed class ConfigWindow : Window, IDisposable
         }
 
         ImGui.SameLine();
-        var status = reactionEngine.StatusText;
-        var statusColor = status switch
-        {
-            "Active" => ColorGreen,
-            "Disabled" => ColorRed,
-            _ when status.StartsWith("Paused", StringComparison.Ordinal) => ColorYellow,
-            _ => ColorMuted,
-        };
-        ImGui.TextColored(statusColor, $"[{status}]");
+        DrawStatusBadge(reactionEngine.StatusText);
 
         ImGui.TextColored(
             ColorMuted,
@@ -108,10 +110,11 @@ public sealed class ConfigWindow : Window, IDisposable
         {
             ImGui.TextColored(ColorMuted, "Last reacted to: None yet");
         }
-    }
 
-    private void DrawTargetFilterSection(ref bool changed)
-    {
+        ImGui.Spacing();
+        ImGui.Separator();
+        ImGui.Spacing();
+
         ImGui.TextUnformatted("Target Filter");
         ImGui.Spacing();
 
@@ -158,53 +161,22 @@ public sealed class ConfigWindow : Window, IDisposable
 
             ImGui.EndCombo();
         }
-    }
 
-    private void DrawEmoteSection(ref bool changed)
-    {
+        ImGui.Spacing();
+        ImGui.Separator();
+        ImGui.Spacing();
+
         ImGui.TextUnformatted("Emote Settings");
         ImGui.Spacing();
 
-        var emotes = emoteExecutor.AvailableEmotes;
-        var currentPreview = GetCurrentEmotePreview(emotes);
-
-        ImGui.SetNextItemWidth(280);
-        if (ImGui.BeginCombo("Select Emote", currentPreview))
+        var command = configuration.EmoteCommand;
+        if (DrawEmotePicker("Select Emote", "prox_emote", ref command, ref proximityEmoteSearch))
         {
-            ImGui.SetNextItemWidth(-1);
-            ImGui.InputTextWithHint("##EmoteSearch", "Search emotes...", ref emoteSearchFilter, 64);
-            ImGui.Separator();
-
-            var filter = emoteSearchFilter.Trim();
-            foreach (var emote in emotes)
-            {
-                if (!string.IsNullOrEmpty(filter)
-                    && !emote.Name.Contains(filter, StringComparison.OrdinalIgnoreCase)
-                    && !emote.Command.Contains(filter, StringComparison.OrdinalIgnoreCase))
-                {
-                    continue;
-                }
-
-                var label = $"{emote.Name} ({emote.Command})###emote_{emote.RowId}";
-                var isSelected = string.Equals(emote.Command, configuration.EmoteCommand, StringComparison.OrdinalIgnoreCase);
-
-                if (ImGui.Selectable(label, isSelected))
-                {
-                    configuration.EmoteCommand = emote.Command;
-                    changed = true;
-                }
-
-                if (isSelected)
-                {
-                    ImGui.SetItemDefaultFocus();
-                }
-            }
-
-            ImGui.EndCombo();
+            configuration.EmoteCommand = command;
+            changed = true;
         }
 
         ImGui.SetNextItemWidth(280);
-        var command = configuration.EmoteCommand;
         if (ImGui.InputText("Emote Command", ref command, 128))
         {
             configuration.EmoteCommand = command;
@@ -226,38 +198,14 @@ public sealed class ConfigWindow : Window, IDisposable
 
         if (ImGui.Button("Test Emote on Current Target"))
         {
-            if (reactionEngine.IsPlayerBlockedForManualTest(out var blockedReason))
-            {
-                testFeedback = blockedReason;
-                testFeedbackIsError = true;
-            }
-            else if (normalized is null)
-            {
-                testFeedback = "Invalid emote command.";
-                testFeedbackIsError = true;
-            }
-            else if (emoteExecutor.ExecuteEmoteCommand(configuration.EmoteCommand, configuration.MotionOnly))
-            {
-                testFeedback = $"Executed '{normalized}'.";
-                testFeedbackIsError = false;
-            }
-            else
-            {
-                testFeedback = "Failed to execute emote command.";
-                testFeedbackIsError = true;
-            }
+            RunManualTest(configuration.EmoteCommand, configuration.MotionOnly);
         }
 
-        if (!string.IsNullOrEmpty(testFeedback))
-        {
-            ImGui.SameLine();
-            ImGui.TextColored(testFeedbackIsError ? ColorRed : ColorGreen, testFeedback);
-        }
-    }
+        ImGui.Spacing();
+        ImGui.Separator();
+        ImGui.Spacing();
 
-    private void DrawRangeAndBehaviorSection(ref bool changed)
-    {
-        ImGui.TextUnformatted("Range & Behavior");
+        ImGui.TextUnformatted("Range & Cooldowns");
         ImGui.Spacing();
 
         var rangeFeet = configuration.RangeFeet;
@@ -293,6 +241,187 @@ public sealed class ConfigWindow : Window, IDisposable
             configuration.RequireLeaveRange = requireLeaveRange;
             changed = true;
         }
+    }
+
+    private void DrawReplyTab(ref bool changed)
+    {
+        var replyEnabled = configuration.ReplyEnabled;
+        if (ImGui.Checkbox("Enable Emote Reply", ref replyEnabled))
+        {
+            configuration.ReplyEnabled = replyEnabled;
+            changed = true;
+        }
+
+        ImGui.SameLine();
+        DrawStatusBadge(reactionEngine.ReplyStatusText);
+
+        if (!string.IsNullOrEmpty(reactionEngine.LastRepliedPlayerName) && reactionEngine.LastReplyUtc is { } lastReplyUtc)
+        {
+            var elapsed = DateTime.UtcNow - lastReplyUtc;
+            ImGui.TextColored(
+                ColorMuted,
+                $"Last replied to: {reactionEngine.LastRepliedPlayerName} with {reactionEngine.LastReplyCommand} ({elapsed.TotalSeconds:F0}s ago)");
+        }
+        else
+        {
+            ImGui.TextColored(ColorMuted, "Last replied to: None yet");
+        }
+
+        ImGui.Spacing();
+        ImGui.Separator();
+        ImGui.Spacing();
+
+        ImGui.TextUnformatted("Reply Emote Selection");
+        ImGui.Spacing();
+
+        var sameEmote = configuration.ReplyWithSameEmoteIfOwned;
+        if (ImGui.Checkbox("Reply with same emote if owned", ref sameEmote))
+        {
+            configuration.ReplyWithSameEmoteIfOwned = sameEmote;
+            changed = true;
+        }
+
+        if (configuration.ReplyWithSameEmoteIfOwned)
+        {
+            ImGui.SetNextItemWidth(220);
+            var currentFallbackLabel = Configuration.GetReplyFallbackDisplayName(configuration.ReplyUnownedBehavior);
+            if (ImGui.BeginCombo("When emote is not owned", currentFallbackLabel))
+            {
+                foreach (var behavior in AllFallbackBehaviors)
+                {
+                    var isSelected = behavior == configuration.ReplyUnownedBehavior;
+                    if (ImGui.Selectable(Configuration.GetReplyFallbackDisplayName(behavior), isSelected))
+                    {
+                        configuration.ReplyUnownedBehavior = behavior;
+                        changed = true;
+                    }
+
+                    if (isSelected)
+                    {
+                        ImGui.SetItemDefaultFocus();
+                    }
+                }
+
+                ImGui.EndCombo();
+            }
+        }
+
+        var showReplyEmotePicker = !configuration.ReplyWithSameEmoteIfOwned
+            || configuration.ReplyUnownedBehavior == ReplyFallbackBehavior.UseFallbackEmote;
+
+        if (showReplyEmotePicker)
+        {
+            var pickerLabel = configuration.ReplyWithSameEmoteIfOwned ? "Fallback Emote" : "Reply Emote";
+            var replyCmd = configuration.ReplyFallbackEmoteCommand;
+
+            if (DrawEmotePicker(pickerLabel, "reply_emote", ref replyCmd, ref replyEmoteSearch))
+            {
+                configuration.ReplyFallbackEmoteCommand = replyCmd;
+                changed = true;
+            }
+
+            ImGui.SetNextItemWidth(280);
+            if (ImGui.InputText("Reply Emote Command", ref replyCmd, 128))
+            {
+                configuration.ReplyFallbackEmoteCommand = replyCmd;
+                changed = true;
+            }
+
+            if (EmoteExecutor.NormalizeEmoteCommand(configuration.ReplyFallbackEmoteCommand, motionOnly: false) is null)
+            {
+                ImGui.TextColored(ColorRed, "Enter a valid slash command starting with '/' (e.g. /wave).");
+            }
+
+            if (ImGui.Button("Test Reply Emote on Current Target"))
+            {
+                var testMotion = configuration.ReplyMotionMode == ReplyMotionMode.AlwaysMotion;
+                RunManualTest(configuration.ReplyFallbackEmoteCommand, testMotion);
+            }
+        }
+
+        ImGui.Spacing();
+        ImGui.Separator();
+        ImGui.Spacing();
+
+        ImGui.TextUnformatted("Reply Behavior & Cooldowns");
+        ImGui.Spacing();
+
+        ImGui.SetNextItemWidth(220);
+        var currentMotionModeLabel = Configuration.GetReplyMotionModeDisplayName(configuration.ReplyMotionMode);
+        if (ImGui.BeginCombo("Reply Motion Mode", currentMotionModeLabel))
+        {
+            foreach (var mode in AllReplyMotionModes)
+            {
+                var isSelected = mode == configuration.ReplyMotionMode;
+                if (ImGui.Selectable(Configuration.GetReplyMotionModeDisplayName(mode), isSelected))
+                {
+                    configuration.ReplyMotionMode = mode;
+                    changed = true;
+                }
+
+                if (isSelected)
+                {
+                    ImGui.SetItemDefaultFocus();
+                }
+            }
+
+            ImGui.EndCombo();
+        }
+
+        var delaySeconds = configuration.ReplyDelaySeconds;
+        ImGui.SetNextItemWidth(200);
+        if (ImGui.SliderFloat("Reply Delay (s)", ref delaySeconds, 0.0f, 5.0f, "%.1f s"))
+        {
+            configuration.ReplyDelaySeconds = delaySeconds;
+            changed = true;
+        }
+
+        var maxDistanceFeet = configuration.ReplyMaxDistanceFeet;
+        ImGui.SetNextItemWidth(200);
+        if (ImGui.SliderFloat("Max Reply Range (ft)", ref maxDistanceFeet, 5.0f, 100.0f, "%.1f ft"))
+        {
+            configuration.ReplyMaxDistanceFeet = maxDistanceFeet;
+            changed = true;
+        }
+
+        ImGui.SameLine();
+        ImGui.TextColored(ColorMuted, $"({maxDistanceFeet / 3.0f:F2} yalms)");
+
+        var replyGlobalCooldown = configuration.ReplyGlobalCooldownSeconds;
+        ImGui.SetNextItemWidth(200);
+        if (ImGui.DragFloat("Global Reply Cooldown (s)", ref replyGlobalCooldown, 0.5f, 1.0f, 60.0f, "%.1f s"))
+        {
+            configuration.ReplyGlobalCooldownSeconds = Math.Clamp(replyGlobalCooldown, 1.0f, 60.0f);
+            changed = true;
+        }
+
+        var replyPerPlayerCooldown = configuration.ReplyPerPlayerCooldownSeconds;
+        ImGui.SetNextItemWidth(200);
+        if (ImGui.DragFloat("Per-Player Reply Cooldown (s)", ref replyPerPlayerCooldown, 1.0f, 3.0f, 3600.0f, "%.0f s"))
+        {
+            configuration.ReplyPerPlayerCooldownSeconds = Math.Clamp(replyPerPlayerCooldown, 3.0f, 3600.0f);
+            changed = true;
+        }
+
+        var applyFilter = configuration.ReplyApplyRaceGenderFilter;
+        if (ImGui.Checkbox("Only reply to matching Target Race & Gender", ref applyFilter))
+        {
+            configuration.ReplyApplyRaceGenderFilter = applyFilter;
+            changed = true;
+        }
+
+        var ignoreMotion = configuration.ReplyIgnoreMotionOnly;
+        if (ImGui.Checkbox("Ignore incoming motion-only emotes", ref ignoreMotion))
+        {
+            configuration.ReplyIgnoreMotionOnly = ignoreMotion;
+            changed = true;
+        }
+    }
+
+    private void DrawSharedFooter(ref bool changed)
+    {
+        ImGui.TextUnformatted("Shared Settings");
+        ImGui.Spacing();
 
         var skipWhileMounted = configuration.SkipWhileMounted;
         if (ImGui.Checkbox("Skip while mounted", ref skipWhileMounted))
@@ -309,26 +438,114 @@ public sealed class ConfigWindow : Window, IDisposable
         }
 
         ImGui.Spacing();
-        if (ImGui.Button("Reset Cooldowns"))
+        if (ImGui.Button("Reset All Cooldowns"))
         {
             reactionEngine.ResetCooldowns();
-            testFeedback = "Cooldowns cleared.";
+            testFeedback = "All cooldowns cleared.";
             testFeedbackIsError = false;
+        }
+
+        if (!string.IsNullOrEmpty(testFeedback))
+        {
+            ImGui.SameLine();
+            ImGui.TextColored(testFeedbackIsError ? ColorRed : ColorGreen, testFeedback);
         }
     }
 
-    private string GetCurrentEmotePreview(IReadOnlyList<EmoteEntry> emotes)
+    private void DrawStatusBadge(string status)
+    {
+        var statusColor = status switch
+        {
+            "Active" => ColorGreen,
+            "Disabled" => ColorRed,
+            "Hook Failed" => ColorRed,
+            _ when status.StartsWith("Paused", StringComparison.Ordinal) => ColorYellow,
+            _ => ColorMuted,
+        };
+        ImGui.TextColored(statusColor, $"[{status}]");
+    }
+
+    private bool DrawEmotePicker(string label, string idSuffix, ref string selectedCommand, ref string searchFilter)
+    {
+        var emotes = emoteExecutor.AvailableEmotes;
+        var currentPreview = GetEmotePreview(emotes, selectedCommand);
+        var updated = false;
+
+        ImGui.SetNextItemWidth(280);
+        if (ImGui.BeginCombo($"{label}###combo_{idSuffix}", currentPreview))
+        {
+            ImGui.SetNextItemWidth(-1);
+            ImGui.InputTextWithHint($"##search_{idSuffix}", "Search emotes...", ref searchFilter, 64);
+            ImGui.Separator();
+
+            var filter = searchFilter.Trim();
+            foreach (var emote in emotes)
+            {
+                if (!string.IsNullOrEmpty(filter)
+                    && !emote.Name.Contains(filter, StringComparison.OrdinalIgnoreCase)
+                    && !emote.Command.Contains(filter, StringComparison.OrdinalIgnoreCase))
+                {
+                    continue;
+                }
+
+                var itemLabel = $"{emote.Name} ({emote.Command})###{idSuffix}_{emote.RowId}";
+                var isSelected = string.Equals(emote.Command, selectedCommand, StringComparison.OrdinalIgnoreCase);
+
+                if (ImGui.Selectable(itemLabel, isSelected))
+                {
+                    selectedCommand = emote.Command;
+                    updated = true;
+                }
+
+                if (isSelected)
+                {
+                    ImGui.SetItemDefaultFocus();
+                }
+            }
+
+            ImGui.EndCombo();
+        }
+
+        return updated;
+    }
+
+    private void RunManualTest(string rawCommand, bool motionOnly)
+    {
+        var normalized = EmoteExecutor.NormalizeEmoteCommand(rawCommand, motionOnly);
+        if (reactionEngine.IsPlayerBlockedForManualTest(out var blockedReason))
+        {
+            testFeedback = blockedReason;
+            testFeedbackIsError = true;
+        }
+        else if (normalized is null)
+        {
+            testFeedback = "Invalid emote command.";
+            testFeedbackIsError = true;
+        }
+        else if (emoteExecutor.ExecuteEmoteCommand(rawCommand, motionOnly))
+        {
+            testFeedback = $"Executed '{normalized}'.";
+            testFeedbackIsError = false;
+        }
+        else
+        {
+            testFeedback = "Failed to execute emote command.";
+            testFeedbackIsError = true;
+        }
+    }
+
+    private static string GetEmotePreview(IReadOnlyList<EmoteEntry> emotes, string command)
     {
         foreach (var emote in emotes)
         {
-            if (string.Equals(emote.Command, configuration.EmoteCommand, StringComparison.OrdinalIgnoreCase))
+            if (string.Equals(emote.Command, command, StringComparison.OrdinalIgnoreCase))
             {
                 return $"{emote.Name} ({emote.Command})";
             }
         }
 
-        return string.IsNullOrWhiteSpace(configuration.EmoteCommand)
+        return string.IsNullOrWhiteSpace(command)
             ? "Choose an emote..."
-            : $"Custom ({configuration.EmoteCommand})";
+            : $"Custom ({command})";
     }
 }
